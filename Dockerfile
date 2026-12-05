@@ -32,8 +32,11 @@ RUN "${CONDA_DIR}/etc/profile.d/mamba.sh"
 RUN conda init bash
 
 RUN mamba update -n base -c defaults mamba conda
-RUN mamba install -c conda-forge -y python=3.11 mamba graph-tool=2.55 git
+RUN mamba install -c conda-forge -y python=3.11 mamba git
+# the following update to latest leads to a breaking change in graph-tool for every graph_tool.topology dependency (as of 29-11-2026 in 4.0 and 4.1 graph_tool.topology was replaced by graph_tool.structure)
+# source: https://graph-tool.skewed.de/static/docs/4.0/structure.html and https://git.skewed.de/count0/graph-tool/-/tags/release-4.0
 RUN mamba update -y --all
+RUN mamba install -c conda-forge -y graph-tool=2.55
 RUN pip install pip==23
 RUN pip install --upgrade pip requests cryptography pyopenssl
 RUN chmod 777 -R /opt/conda
