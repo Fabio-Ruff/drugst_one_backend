@@ -36,7 +36,7 @@ _ID_SPACE_BY_ROBUST_NAMESPACE = {
 
 def _normalize_id_space(id_space: object) -> str:
     """Normalize the frontend identifiers to a common vocabulary that can be used for further mappings"""
-    # follows nf-core namespace mapping
+    # follows nf-core namespace mapping 
     if not isinstance(id_space, str):
         raise ValueError(f"Unsupported identifier namespace: {id_space!r}")
 
@@ -57,6 +57,7 @@ def _normalize_dataset(
     dataset: object, 
     default_name: str
 ) -> dict[str, object]:
+    """Normalize the frontend dataset selection (with default values and false license)."""
     if not dataset:
         return {"name": default_name, "licenced": False}
     if isinstance(dataset, str):
@@ -121,6 +122,7 @@ def _prepare_inputs(
         task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi", "NeDRex")
     )
 
+    # TODO: ENSEMBL .gt files would be available on full backend build (comment out NeDReX due to failure) -> rethink: common namespace for all graphs (as robust tool does still not accept ENSEMBLE?)
     filename = f"{graph_id_space}_{ppi_dataset['name']}-{pdi_dataset['name']}"
     if ppi_dataset.get("licenced") or pdi_dataset.get("licenced"):
         filename += "_licenced"
@@ -347,12 +349,6 @@ def robust_bias(task_hook: TaskHook):
     # Reasonable default: internally handled path!
     # Acceptable values: valid file paths with valid file format (newline-separated list of gene/protein identifiers)
     seeds = list(task_hook.parameters.get("seeds", []))
-    ppi_dataset = _normalize_dataset(
-        task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi", "NeDRex")
-    )
-    pdi_dataset = _normalize_dataset(
-        task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi", "NeDRex")
-    )
 
     # Type: string path to a file
     # Semantics: path to the output file where the results will be saved
@@ -450,8 +446,9 @@ def robust_bias(task_hook: TaskHook):
     if gt.openmp_enabled():
             gt.openmp_set_num_threads(num_threads)
 
-    # the analyis tab that is opened specifies what the user targets
-    search_target = task_hook.parameters.get("target", "drug-target")
+    # the dataset selection of the user what the user targets
+    ppi_dataset = _normalize_dataset(task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi", "NeDRex"))
+    pdi_dataset = _normalize_dataset(task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi", "NeDRex"))
 
     conda = shutil.which("conda")
     if conda is None:
@@ -468,7 +465,7 @@ def robust_bias(task_hook: TaskHook):
 
         task_hook.set_progress(0.3, "Running the robust-bias-aware tool")
         command = [
-            conda, "run", "--no-capture-output", "--name", CONDA_ENV_NAME, "--", # explicit conda end necessary: as name -n both conda and tool command
+            conda, "run", "--no-capture-output", "--name", CONDA_ENV_NAME, "--", # explicit conda end necessary: as short name "-n" is used for both conda and tool command
             TOOL_EXECUTABLE,
             "--seeds", str(seeds_file),
             "--outfile", str(output_file),

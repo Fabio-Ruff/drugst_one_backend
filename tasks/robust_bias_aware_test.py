@@ -1,4 +1,4 @@
-from tasks.robust_bias import robust_bias
+from tasks.robust_bias_aware import robust_bias
 from tasks.task_hook import TaskHook
 import argparse
 from pathlib import Path

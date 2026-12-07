@@ -54,9 +54,9 @@ RUN apt update && apt upgrade -y
 RUN apt install -y supervisor nginx libgtk-3-dev
 
 # ROBUST-BIAS-AWARE uses the same environment as the nfcore/diseasemodulediscovery pipeline, which is available via bioconda
-COPY tasks/environments/robust_bias/environment.yml /tmp/robust_bias_environment.yml
+COPY tasks/environments/robust_bias_aware/environment.yml /tmp/robust_bias_aware_environment.yml
 #RUN mamba env create --file /tmp/robust_bias_environment.yml
-RUN mamba env create -y --file /tmp/robust_bias_environment.yml && mamba clean -afy
+RUN mamba env create -y --file /tmp/robust_bias_aware_environment.yml && mamba clean -afy
 # possible permission fix for conda environment
 #RUN chmod 777 -R /opt/conda/envs/robust-bias-aware
 
