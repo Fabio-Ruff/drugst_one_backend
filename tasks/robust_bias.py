@@ -468,7 +468,7 @@ def robust_bias(task_hook: TaskHook):
 
         task_hook.set_progress(0.3, "Running the robust-bias-aware tool")
         command = [
-            conda, "run", "--no-capture-output", "-n", CONDA_ENV_NAME,
+            conda, "run", "--no-capture-output", "--name", CONDA_ENV_NAME, "--", # explicit conda end necessary: as name -n both conda and tool command
             TOOL_EXECUTABLE,
             "--seeds", str(seeds_file),
             "--outfile", str(output_file),
