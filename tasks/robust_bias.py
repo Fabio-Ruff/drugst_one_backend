@@ -2,9 +2,15 @@ import logging
 import shutil
 import subprocess
 import tempfile
+import os
+import sys
 from pathlib import Path
 
+import graph_tool as gt
+from drugstone.settings import DEFAULTS
 from tasks.task_hook import TaskHook
+from tasks.util.custom_network import add_edges, filter_proteins, remove_ppi_edges
+from tasks.util.read_graph_tool_graph import read_graph_tool_graph
 
 
 CONDA_ENV_NAME = "robust_bias_aware"
@@ -12,6 +18,18 @@ TOOL_EXECUTABLE = "robust-bias-aware"
 TOOL_TIMEOUT_SECONDS = 25 * 60
 logger = logging.getLogger(__name__)
 
+_ROBUST_NAMESPACE_BY_ID_SPACE = {
+    "symbol": "GENE_SYMBOL",
+    "uniprot": "UNIPROT",
+    "entrez": "ENTREZ",
+    # ROBUST does not accept Ensembl gene identifiers.
+    "ensg": "GENE_SYMBOL",
+}
+_ID_SPACE_BY_ROBUST_NAMESPACE = {
+    "GENE_SYMBOL": "symbol",
+    "UNIPROT": "uniprot",
+    "ENTREZ": "entrez",
+}
 
 def _map_identifier(id_space: object) -> str:
     # this maps the identifier string to the namespace expected by robust-bias-aware 
@@ -33,21 +51,91 @@ def _map_identifier(id_space: object) -> str:
     return namespace
 
 
-def _prepare_inputs(task_hook: TaskHook, work_dir: Path, seed_list: list) -> tuple[Path, Path]:
+def _prepare_inputs(task_hook: TaskHook, work_dir: Path, seeds: list) -> tuple[Path, Path]:
     """Create the seed and network files expected by robust-bias-aware."""
-    # write the seed list to a file
+    # ID space determines the namespace of the graph file as input to robust-bias-aware
+    id_space = task_hook.parameters.get("config", {}).get("identifier", "symbol")
+    namespace = _map_identifier(id_space)
+
+    # write the network to a file (implementation following keypathwayminer_task.py)
+    # frontend dataset selection which specifies mapping to local .gt graph file
+    is_reviewed = id_space = task_hook.parameters.get("config", {}).get("reviewed", False)
+    ppi_dataset = task_hook.parameters.get("ppi_dataset")
+    if not ppi_dataset:
+        ppi_dataset = {"name": DEFAULTS.get("ppi", "NeDRex"), "licenced": False}
+    pdi_dataset = task_hook.parameters.get("pdi_dataset")
+    if not pdi_dataset:
+        pdi_dataset = {"name": DEFAULTS.get("pdi", "NeDRex"), "licenced": False}
+
+    filename = f"{id_space}_{ppi_dataset['name']}-{pdi_dataset['name']}"
+    if ppi_dataset.get("licenced") or pdi_dataset.get("licenced"):
+        filename += "_licenced"
+    if is_reviewed:
+        filename += "_reviewed"
+    file_path = os.path.join(task_hook.data_directory, filename + ".gt")
+
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"Network file not found: {file_path}")
+
+    # Read graph, target='protein' strips drug nodes and keeps only the PPI network
+    g, seed_ids, _ = read_graph_tool_graph(file_path, seeds, id_space, sys.maxsize, target="protein")
+
+    # Apply custom edges and/or custom nodes if configured
+    custom_edges = task_hook.parameters.get("custom_edges", False)
+    no_default_edges = task_hook.parameters.get("exclude_drugstone_ppi_edges", False)
+    custom_nodes = task_hook.parameters.get("network_nodes", False)
+
+    if custom_edges:
+        if no_default_edges:
+            g = remove_ppi_edges(g)
+        edges = task_hook.parameters.get("input_network", {}).get("edges", [])
+        g = add_edges(g, edges)
+
+    if custom_nodes:
+        g, seed_ids, _ = filter_proteins(g, custom_nodes, [], seeds)
+
+    # write the seed list to a newline separated file
+    # TODO: ensure that the seed list is in the specified namespace (otherwise map over)
     seeds_file = work_dir / "seeds.txt"
     with seeds_file.open("w") as f:
-        for seed in seed_list:
+        for seed in seeds:
             f.write(f"{seed}\n")
 
-    # write the network to a file
-    network_file = work_dir / "network.graphml"
+    # --- 2. Serialize graph to 2-column TSV edge list
+    task_hook.set_progress(0.2, "Serializing network for robust-bias-aware")
+
+    node_attr = "internal_id"
+    edges_seen = set()
+    network_lines = []
+
+    for e in g.edges(): # for every edge: write out source and target into tsv once (tab separated edge list)
+        u = g.vertex_properties[node_attr][e.source()]
+        v = g.vertex_properties[node_attr][e.target()]
+        if not u or not v or u == v:
+            continue
+        edge_key = (min(u, v), max(u, v))
+        if edge_key not in edges_seen:
+            edges_seen.add(edge_key)
+            network_lines.append(f"{u}\t{v}\n")
+
+    if not network_lines:
+        raise RuntimeError("No edges found in the active network to send to robust-bias-aware.")
+
+    network_tsv = "".join(network_lines)
+
+    network_file = work_dir / "network.tsv"
     with network_file.open("w") as f:
-        pass 
+        network_file.write_text(network_tsv)
 
-    return seeds_file, network_file
+    return seeds_file, network_file, namespace
 
+def read_seeds(path):
+    """
+    Loads a list of seeds from a file containing one line per seed gene.
+    """
+    with open(path, "r") as file:
+        seeds = [line.strip() for line in file.readlines() if line.strip()]
+    return seeds
 
 def _parse_output(output_file: Path) -> dict:
     """Convert the tool's GraphML output to the DrugstOne result format."""
@@ -71,7 +159,6 @@ def robust_bias(task_hook: TaskHook):
     # Reasonable default: internally handled path!
     # Acceptable values: valid file paths with valid file format (newline-separated list of gene/protein identifiers)
     seeds = list(task_hook.parameters.get("seeds", []))
-    #TODO: preprocessing: take the list of seeds and write them to a file in the temporary directory, then pass that file path to the robust-bias-aware tool
 
     # Type: string path to a file
     # Semantics: path to the output file where the results will be saved
@@ -81,8 +168,7 @@ def robust_bias(task_hook: TaskHook):
         #- .graphml: A .graphml file is written that contains the following vertex properties: isSeed, significance, nrOfOccurrences, connected_components_id, trees
         #- .csv: A .csv file which contains a vertex table with #occurrences, %occurrences, terminal (isSeed) 
         #- everything else: An edge list
-    #TODO: preprocessing: define the output file path in the temporary directory, then pass that file path to the robust-bias-aware tool
-    output_file = None
+    # output file is created in a temporary directory and passed to the tool, then parsed and returned to the frontend via task_hook.set_results()
 
     #TODO: after implementation of basic features with defaults, clarify if these options should also be available to user frontend
     ## Optional arguments:
@@ -99,7 +185,6 @@ def robust_bias(task_hook: TaskHook):
             # 2. '.tsv' file should be tab-separated
             # 3. '.csv' file should be comma-separated
     # TODO: as Drugstone offers more PPI datasets (+ NeDRex, IID, IntAct, OmniPath) usage of a text file is preferred 
-    network = task_hook.parameters.get("ppi_dataset", "BioGRID")
 
     # --alpha ALPHA
     # Type: float
@@ -139,8 +224,7 @@ def robust_bias(task_hook: TaskHook):
     # Example: --namespace GENE_SYMBOL
     # Reasonable default: GENE_SYMBOL
     # Acceptable values: ENTREZ, GENE_SYMBOL, UNIPROT
-    id_space = task_hook.parameters.get("config", {}).get("identifier", "symbol")
-    namespace = _map_identifier(id_space)
+    # namespace passed to tool is determined by the id_space frontend parameter and PPI dataset namespace availability
 
     # --study_bias_scores STUDY_BIAS_SCORES
     # Type: str or file
@@ -168,19 +252,12 @@ def robust_bias(task_hook: TaskHook):
     # Example: 1.
     # Reasonable default: 1.
     # Note: We probably do not want to expose this parameter to the user.
-    #TODO: probably only needed with gt with OpenMP support, check if needed and add funcitonality
     num_threads = task_hook.parameters.get("num_threads", 1)
+    if gt.openmp_enabled():
+            gt.openmp_set_num_threads(num_threads)
 
-    # frontend PPI dataset selection?
-    ppi_dataset = task_hook.parameters.get("ppi_dataset")
-    pdi_dataset = task_hook.parameters.get("pdi_dataset")
-    # probably the analyis tab that is opened?
+    # the analyis tab that is opened specifies what the user targets
     search_target = task_hook.parameters.get("target", "drug-target")
-
-    #TODO: probably with network customization, check if needed and add functionality
-    #custom_edges = task_hook.parameters.get("custom_edges", False)
-    #no_default_edges = task_hook.parameters.get("exclude_drugstone_ppi_edges", False)   
-    #custom_nodes = task_hook.parameters.get("network_nodes", False)
 
     conda = shutil.which("conda")
     if conda is None:
@@ -190,7 +267,9 @@ def robust_bias(task_hook: TaskHook):
 
     with tempfile.TemporaryDirectory(prefix="robust-bias-") as temp_dir:
         work_dir = Path(temp_dir)
-        seeds_file, network_file = _prepare_inputs(task_hook, work_dir, seeds)
+
+        # load the selected network and seeds (including namespace mapping) into temporary files
+        seeds_file, network_file, namespace = _prepare_inputs(task_hook, work_dir, seeds)
         output_file = work_dir / "robust-bias.graphml"
 
         task_hook.set_progress(0.3, "Running the robust-bias-aware tool")
@@ -199,6 +278,7 @@ def robust_bias(task_hook: TaskHook):
             TOOL_EXECUTABLE,
             "--seeds", str(seeds_file),
             "--outfile", str(output_file),
+            "--network", str(network_file),
             "--alpha", str(alpha),
             "--beta", str(beta),
             "--n", str(num_trees),
