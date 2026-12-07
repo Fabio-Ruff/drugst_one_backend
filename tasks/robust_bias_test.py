@@ -2,6 +2,7 @@ from tasks.robust_bias import robust_bias
 from tasks.task_hook import TaskHook
 import argparse
 
+
 def robust_bias_test(algorithm, parameters):
 
     def set_progress(progress, status):
@@ -19,16 +20,56 @@ def robust_bias_test(algorithm, parameters):
             print(f'   Edge #{j + 1}: {edge["from"]} -> {edge["to"]}')
         print()
         print(results.get('node_attributes'))
-            
+
     task_hook = TaskHook(parameters, '../data/', set_progress, set_result)
     algorithm(task_hook)
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser("Test suite for robust_bias_task.py.")
-    parser.add_argument("--seeds", type=str, nargs="+", default=['P35612', 'O95158', 'Q9Y6D9', 'Q8N7H5'],
-                        help="Names of selected seed proteins (UNIPROT IDs or names of viral proteins).")
 
-    # make further arguments available to the robust_bias function once implemented
-    
-    parameters = vars(parser.parse_args())
-    robust_bias_test(robust_bias, parameters)
+def build_parser():
+    parser = argparse.ArgumentParser("Test suite for robust_bias.py.")
+    parser.add_argument("--seeds", type=str, nargs="+", default=['P35612', 'O95158', 'Q9Y6D9', 'Q8N7H5'],
+                        help="Names of selected seed proteins.")
+    parser.add_argument("--ppi-dataset", "--network", dest="ppi_dataset", type=str, default="NeDRex",
+                        help="PPI network identifier or input file.")
+    parser.add_argument("--pdi-dataset", type=str, default="NeDRex",
+                        help="Optional protein-drug interaction dataset.")
+    parser.add_argument("--target", type=str, default="drug-target",
+                        help="Analysis target.")
+    # not needed to be set as a parameter as these are normally all defaults
+    parser.add_argument("--alpha", type=float, default=0.25,
+                        help="Initial fraction for ROBUST (0 to 1).")
+    parser.add_argument("--beta", type=float, default=0.90,
+                        help="Reduction factor for ROBUST (0 to 1).")
+    parser.add_argument("--num-trees", "--n", dest="num_trees", type=int, default=30,
+                        help="Number of Steiner trees to compute.")
+    parser.add_argument("--tau", type=float, default=0.1,
+                        help="Threshold fraction for a node to be considered robust (0, 1].")
+    parser.add_argument("--identifier", type=str, default="symbol",
+                        help="Seed identifier type: symbol, ENTREZ, or UNIPROT.")
+    parser.add_argument("--study-bias-scores", type=str, default="BAIT_USAGE",
+                        help="Study bias score source or input file.")
+    parser.add_argument("--gamma", type=float, default=1.0,
+                        help="Study-bias weighting parameter (0 to 1).")
+    parser.add_argument("--num-threads", type=int, default=1,
+                        help="Number of threads used by the analysis.")
+    return parser
+
+
+def parse_parameters(args=None):
+    parameters = vars(build_parser().parse_args(args))
+    parameters["config"] = {"identifier": parameters.pop("identifier")}
+    # make parameters dicts as expected by the algorithm (for testing purposes use unlicensed)
+    parameters["ppi_dataset"] = {
+        "name": parameters["ppi_dataset"],
+        "licenced": False,
+    }
+    parameters["pdi_dataset"] = {
+        "name": parameters["pdi_dataset"],
+        "licenced": False,
+    }
+
+    return parameters
+
+
+if __name__ == '__main__':
+    robust_bias_test(robust_bias, parse_parameters())
