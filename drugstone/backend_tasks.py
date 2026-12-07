@@ -101,7 +101,7 @@ def run_task(token, algorithm, parameters):
         elif algorithm == 'first-neighbor':
             from tasks.first_neighbor import first_neighbor
             first_neighbor(task_hook)
-        elif algorithm == 'robust-bias':
+        elif algorithm == 'robust-bias-aware':
             from tasks.robust_bias import robust_bias
             robust_bias(task_hook)
 
