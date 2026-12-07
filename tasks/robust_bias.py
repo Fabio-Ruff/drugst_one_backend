@@ -12,6 +12,7 @@ from drugstone.util.query_db import query_proteins_by_identifier
 from tasks.task_hook import TaskHook
 from tasks.util.custom_network import add_edges, filter_proteins, remove_ppi_edges
 from tasks.util.read_graph_tool_graph import read_graph_tool_graph
+from tasks.util.module_parser import parse_module
 
 
 CONDA_ENV_NAME = "robust_bias_aware"
@@ -23,7 +24,7 @@ _ROBUST_NAMESPACE_BY_ID_SPACE = {
     "symbol": "GENE_SYMBOL",
     "uniprot": "UNIPROT",
     "entrez": "ENTREZ",
-    # ROBUST does not accept Ensembl gene identifiers.
+    # ROBUST does not accept Ensembl gene identifiers -> maps to GENE_SYMBOL, which is also used for graph namespace
     "ensg": "GENE_SYMBOL",
 }
 _ID_SPACE_BY_ROBUST_NAMESPACE = {
@@ -34,20 +35,35 @@ _ID_SPACE_BY_ROBUST_NAMESPACE = {
 
 
 def _normalize_id_space(id_space: object) -> str:
+    """Normalize the frontend identifiers to a common vocabulary that can be used for further mappings"""
+    # follows nf-core namespace mapping
     if not isinstance(id_space, str):
         raise ValueError(f"Unsupported identifier namespace: {id_space!r}")
 
     normalized = id_space.strip().lower()
-    if normalized == "gene_symbol":
+    if normalized == "gene_symbol": # TODO: check if front-end can ever pass this
         normalized = "symbol"
     if normalized not in _ROBUST_NAMESPACE_BY_ID_SPACE:
         raise ValueError(f"Unsupported identifier namespace: {id_space!r}")
     return normalized
 
 
-def _map_identifier(id_space: object) -> str:
-    """Return the ROBUST namespace corresponding to a frontend identifier space."""
-    return _ROBUST_NAMESPACE_BY_ID_SPACE[_normalize_id_space(id_space)]
+def _map_identifier(normalized_id_space: str) -> str:
+    """Return the ROBUST namespace for an already-normalized identifier space."""
+    return _ROBUST_NAMESPACE_BY_ID_SPACE[normalized_id_space]
+
+
+def _normalize_dataset(
+    dataset: object, 
+    default_name: str
+) -> dict[str, object]:
+    if not dataset:
+        return {"name": default_name, "licenced": False}
+    if isinstance(dataset, str):
+        return {"name": dataset, "licenced": False}
+    if isinstance(dataset, dict):
+        return dataset
+    raise ValueError(f"Unsupported dataset configuration: {dataset!r}")
 
 
 def _map_ids_to_graph_namespace(
@@ -62,6 +78,7 @@ def _map_ids_to_graph_namespace(
     if not clean_ids:
         return {}
 
+    # this creates a lookup table for ENSEMBL gene identifiers to the graph namespace (e.g., symbols) -> follows first_neighbour.py
     records, _ = query_proteins_by_identifier(clean_ids, id_space, reviewed)
     mapped: dict[str, set[str]] = {}
     for record in records:
@@ -91,18 +108,18 @@ def _prepare_inputs(
         task_hook.parameters.get("config", {}).get("identifier", "symbol")
     )
     namespace = _map_identifier(requested_id_space)
-    # Ensembl IDs are not supported by ROBUST and the precomputed graphs use symbols.
+    # Ensembl IDs are not supported by ROBUST and the precomputed graphs use only (symbol, entrez, uniprot) namespaces, so we map Ensembl IDs to symbols before loading the graph
     graph_id_space = _ID_SPACE_BY_ROBUST_NAMESPACE[namespace]
 
-    # write the network to a file (implementation following keypathwayminer_task.py)
+    # write the network to a file (implementation following keypathwayminer_task.py, with PPI edge network filtering)
     # frontend dataset selection which specifies mapping to local .gt graph file
     reviewed = task_hook.parameters.get("config", {}).get("reviewed", False)
-    ppi_dataset = task_hook.parameters.get("ppi_dataset")
-    if not ppi_dataset:
-        ppi_dataset = {"name": DEFAULTS.get("ppi", "NeDRex"), "licenced": False}
-    pdi_dataset = task_hook.parameters.get("pdi_dataset")
-    if not pdi_dataset:
-        pdi_dataset = {"name": DEFAULTS.get("pdi", "NeDRex"), "licenced": False}
+    ppi_dataset = _normalize_dataset(
+        task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi", "NeDRex")
+    )
+    pdi_dataset = _normalize_dataset(
+        task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi", "NeDRex")
+    )
 
     filename = f"{graph_id_space}_{ppi_dataset['name']}-{pdi_dataset['name']}"
     if ppi_dataset.get("licenced") or pdi_dataset.get("licenced"):
@@ -128,6 +145,7 @@ def _prepare_inputs(
         ids_to_map.extend(custom_nodes)
     for edge in input_edges:
         ids_to_map.extend([edge["from"], edge["to"]])
+    # all seeds and custom nodes/edges are mapped to the graph namespace (e.g., symbols) before loading the graph
     ids_by_input = _map_ids_to_graph_namespace(
         ids_to_map, requested_id_space, reviewed
     )
@@ -176,6 +194,8 @@ def _prepare_inputs(
     edges_seen = set()
     network_lines = []
 
+    # explicitly check for protein-protein edges and skip any other edge types (e.g., drug-target edges) to ensure that the network is a PPI network
+    # this is in constrast to keypathwayminer_task.py which uses both edges, but custom_network.py also uses this e-type check
     for e in g.edges():
         if g.edge_properties["type"][e] != "protein-protein":
             continue
@@ -229,19 +249,87 @@ def _prepare_inputs(
     return seeds_file, network_file, namespace
 
 
-def read_seeds(path):
-    """
-    Loads a list of seeds from a file containing one line per seed gene.
-    """
-    with open(path, "r") as file:
-        seeds = [line.strip() for line in file.readlines() if line.strip()]
-    return seeds
+def _graph_value_to_json(value: object) -> object:
+    """Convert graph-tool property values into JSON-compatible Python values."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    if isinstance(value, (list, tuple)):
+        return [_graph_value_to_json(item) for item in value]
+    if hasattr(value, "tolist"):
+        return _graph_value_to_json(value.tolist())
+    if hasattr(value, "item"):
+        return _graph_value_to_json(value.item())
+    raise TypeError(f"Unsupported GraphML property value: {type(value).__name__}")
 
-def _parse_output(output_file: Path) -> dict:
-    """Convert the tool's GraphML output to the DrugstOne result format."""
-    raise NotImplementedError(
-        "Fill in GraphML parsing and DrugstOne result construction."
+
+def _parse_output(output_file: Path, seeds_file: Path) -> dict:
+    """Uses the module parser utility, then convert its GraphML result to DrugstOne's schema."""
+    if not output_file.is_file():
+        raise FileNotFoundError(f"ROBUST output file not found: {output_file}")
+    if not seeds_file.is_file():
+        raise FileNotFoundError(f"ROBUST seed file not found: {seeds_file}")
+
+    parsed_output = output_file.with_name(f"{output_file.stem}-parsed.graphml")
+    parse_module(
+        file_in=output_file,
+        tool="robust_bias_aware",
+        module=output_file,
+        seeds_path=seeds_file,
+        output=str(parsed_output),
     )
+    graph = gt.load_graph(str(parsed_output))
+    vertex_properties = graph.vertex_properties
+    missing_properties = {"name", "is_seed"}.difference(vertex_properties)
+    if missing_properties:
+        raise ValueError(
+            "Parsed ROBUST GraphML is missing required vertex properties: "
+            f"{sorted(missing_properties)}"
+        )
+
+    names = vertex_properties["name"]
+    is_seed_property = vertex_properties["is_seed"]
+    vertices = list(graph.vertices())
+    node_ids = [str(names[vertex]) for vertex in vertices]
+    if any(not node_id for node_id in node_ids):
+        raise ValueError("Parsed ROBUST GraphML contains a node without an identifier.")
+    if len(node_ids) != len(set(node_ids)):
+        raise ValueError("Parsed ROBUST GraphML contains duplicate node identifiers.")
+
+    is_seed = {
+        node_id: bool(is_seed_property[vertex])
+        for node_id, vertex in zip(node_ids, vertices)
+    }
+    node_attributes = {
+        "node_types": {node_id: "protein" for node_id in node_ids},
+        "is_seed": is_seed,
+    }
+    for property_name in (
+        "significance",
+        "nrOfOccurrences",
+        "connected_components_id",
+        "trees",
+    ):
+        if property_name in vertex_properties:
+            property_map = vertex_properties[property_name]
+            node_attributes[property_name] = {
+                node_id: _graph_value_to_json(property_map[vertex])
+                for node_id, vertex in zip(node_ids, vertices)
+            }
+
+    edges = [
+        {
+            "from": str(names[edge.source()]),
+            "to": str(names[edge.target()]),
+        }
+        for edge in graph.edges()
+    ]
+    return {
+        "network": {"nodes": node_ids, "edges": edges},
+        "target_nodes": [node_id for node_id in node_ids if not is_seed[node_id]],
+        "node_attributes": node_attributes,
+    }
 
 
 def robust_bias(task_hook: TaskHook):
@@ -259,6 +347,12 @@ def robust_bias(task_hook: TaskHook):
     # Reasonable default: internally handled path!
     # Acceptable values: valid file paths with valid file format (newline-separated list of gene/protein identifiers)
     seeds = list(task_hook.parameters.get("seeds", []))
+    ppi_dataset = _normalize_dataset(
+        task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi", "NeDRex")
+    )
+    pdi_dataset = _normalize_dataset(
+        task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi", "NeDRex")
+    )
 
     # Type: string path to a file
     # Semantics: path to the output file where the results will be saved
@@ -284,7 +378,7 @@ def robust_bias(task_hook: TaskHook):
             # 1. '.txt' file should be space-separated
             # 2. '.tsv' file should be tab-separated
             # 3. '.csv' file should be comma-separated
-    # TODO: as Drugstone offers more PPI datasets (+ NeDRex, IID, IntAct, OmniPath) usage of a text file is preferred 
+    # as Drugstone offers more PPI datasets (+ NeDRex, IID, IntAct, OmniPath) usage of a text file is preferred
 
     # --alpha ALPHA
     # Type: float
@@ -409,4 +503,11 @@ def robust_bias(task_hook: TaskHook):
             )
 
         task_hook.set_progress(0.9, "Parsing robust-bias-aware results")
-        task_hook.set_results(_parse_output(output_file))
+
+        results = _parse_output(output_file, seeds_file)
+        results.update({
+            "parameters": task_hook.parameters,
+            "gene_interaction_dataset": ppi_dataset,
+            "drug_interaction_dataset": pdi_dataset,
+        })
+        task_hook.set_results(results)

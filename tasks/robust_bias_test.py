@@ -1,6 +1,7 @@
 from tasks.robust_bias import robust_bias
 from tasks.task_hook import TaskHook
 import argparse
+from pathlib import Path
 
 
 def robust_bias_test(algorithm, parameters):
@@ -21,7 +22,9 @@ def robust_bias_test(algorithm, parameters):
         print()
         print(results.get('node_attributes'))
 
-    task_hook = TaskHook(parameters, '../data/', set_progress, set_result)
+    # try setting the data directory path dynamically
+    data_directory = Path(__file__).resolve().parents[1] / "data"
+    task_hook = TaskHook(parameters, str(data_directory), set_progress, set_result)
     algorithm(task_hook)
 
 
@@ -44,8 +47,8 @@ def build_parser():
                         help="Number of Steiner trees to compute.")
     parser.add_argument("--tau", type=float, default=0.1,
                         help="Threshold fraction for a node to be considered robust (0, 1].")
-    parser.add_argument("--identifier", type=str, default="symbol",
-                        help="Seed identifier type: symbol, ENTREZ, or UNIPROT.")
+    parser.add_argument("--identifier", type=str, default="uniprot",
+                        help="Seed identifier type: symbol, uniprot, entrez, or ensg.")
     parser.add_argument("--study-bias-scores", type=str, default="BAIT_USAGE",
                         help="Study bias score source or input file.")
     parser.add_argument("--gamma", type=float, default=1.0,
