@@ -8,6 +8,7 @@ from pathlib import Path
 
 import graph_tool as gt
 from drugstone.settings import DEFAULTS
+from drugstone.util.query_db import query_proteins_by_identifier
 from tasks.task_hook import TaskHook
 from tasks.util.custom_network import add_edges, filter_proteins, remove_ppi_edges
 from tasks.util.read_graph_tool_graph import read_graph_tool_graph
@@ -31,35 +32,71 @@ _ID_SPACE_BY_ROBUST_NAMESPACE = {
     "ENTREZ": "entrez",
 }
 
+
+def _normalize_id_space(id_space: object) -> str:
+    if not isinstance(id_space, str):
+        raise ValueError(f"Unsupported identifier namespace: {id_space!r}")
+
+    normalized = id_space.strip().lower()
+    if normalized == "gene_symbol":
+        normalized = "symbol"
+    if normalized not in _ROBUST_NAMESPACE_BY_ID_SPACE:
+        raise ValueError(f"Unsupported identifier namespace: {id_space!r}")
+    return normalized
+
+
 def _map_identifier(id_space: object) -> str:
-    # this maps the identifier string to the namespace expected by robust-bias-aware 
-    identifier = id_space.upper() if isinstance(id_space, str) else None
-    namespaces = {
-        "SYMBOL": "GENE_SYMBOL",
-        "GENE_SYMBOL": "GENE_SYMBOL",
-        "ENTREZ": "ENTREZ",
-        "UNIPROT": "UNIPROT",
-    }
-    namespace = namespaces.get(identifier) if identifier is not None else None
-    if namespace is None:
-        logger.warning(
-            "provided identifier %s not supported with robust_bias_aware, "
-            "default GENE_SYMBOL will be used",
-            id_space,
-        )
-        return "GENE_SYMBOL"
-    return namespace
+    """Return the ROBUST namespace corresponding to a frontend identifier space."""
+    return _ROBUST_NAMESPACE_BY_ID_SPACE[_normalize_id_space(id_space)]
 
 
-def _prepare_inputs(task_hook: TaskHook, work_dir: Path, seeds: list) -> tuple[Path, Path]:
+def _map_ids_to_graph_namespace(
+    ids: list[object],
+    id_space: str,
+    reviewed: bool,
+) -> dict[str, set[str]]:
+    """Map frontend IDs to the IDs used by the selected graph."""
+    clean_ids = {str(value).strip() for value in ids if value}
+    if id_space != "ensg":
+        return {value.casefold(): {value} for value in clean_ids}
+    if not clean_ids:
+        return {}
+
+    records, _ = query_proteins_by_identifier(clean_ids, id_space, reviewed)
+    mapped: dict[str, set[str]] = {}
+    for record in records:
+        graph_ids = record.get("symbol") or []
+        if not isinstance(graph_ids, (list, tuple, set)):
+            graph_ids = [graph_ids]
+        source_ids = record.get(id_space) or []
+        if not isinstance(source_ids, (list, tuple, set)):
+            source_ids = [source_ids]
+        for source_id in source_ids:
+            if source_id:
+                mapped.setdefault(str(source_id).casefold(), set()).update(
+                    str(graph_id).strip()
+                    for graph_id in graph_ids
+                    if graph_id and str(graph_id).strip()
+                )
+    return mapped
+
+
+def _prepare_inputs(
+    task_hook: TaskHook,
+    work_dir: Path,
+    seeds: list[object],
+) -> tuple[Path, Path, str]:
     """Create the seed and network files expected by robust-bias-aware."""
-    # ID space determines the namespace of the graph file as input to robust-bias-aware
-    id_space = task_hook.parameters.get("config", {}).get("identifier", "symbol")
-    namespace = _map_identifier(id_space)
+    requested_id_space = _normalize_id_space(
+        task_hook.parameters.get("config", {}).get("identifier", "symbol")
+    )
+    namespace = _map_identifier(requested_id_space)
+    # Ensembl IDs are not supported by ROBUST and the precomputed graphs use symbols.
+    graph_id_space = _ID_SPACE_BY_ROBUST_NAMESPACE[namespace]
 
     # write the network to a file (implementation following keypathwayminer_task.py)
     # frontend dataset selection which specifies mapping to local .gt graph file
-    is_reviewed = id_space = task_hook.parameters.get("config", {}).get("reviewed", False)
+    reviewed = task_hook.parameters.get("config", {}).get("reviewed", False)
     ppi_dataset = task_hook.parameters.get("ppi_dataset")
     if not ppi_dataset:
         ppi_dataset = {"name": DEFAULTS.get("ppi", "NeDRex"), "licenced": False}
@@ -67,67 +104,130 @@ def _prepare_inputs(task_hook: TaskHook, work_dir: Path, seeds: list) -> tuple[P
     if not pdi_dataset:
         pdi_dataset = {"name": DEFAULTS.get("pdi", "NeDRex"), "licenced": False}
 
-    filename = f"{id_space}_{ppi_dataset['name']}-{pdi_dataset['name']}"
+    filename = f"{graph_id_space}_{ppi_dataset['name']}-{pdi_dataset['name']}"
     if ppi_dataset.get("licenced") or pdi_dataset.get("licenced"):
         filename += "_licenced"
-    if is_reviewed:
+    if reviewed:
         filename += "_reviewed"
     file_path = os.path.join(task_hook.data_directory, filename + ".gt")
 
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"Network file not found: {file_path}")
 
-    # Read graph, target='protein' strips drug nodes and keeps only the PPI network
-    g, seed_ids, _ = read_graph_tool_graph(file_path, seeds, id_space, sys.maxsize, target="protein")
-
-    # Apply custom edges and/or custom nodes if configured
+    # Map identifiers before loading the graph: ENSG seeds map to graph symbols.
     custom_edges = task_hook.parameters.get("custom_edges", False)
     no_default_edges = task_hook.parameters.get("exclude_drugstone_ppi_edges", False)
     custom_nodes = task_hook.parameters.get("network_nodes", False)
+    input_edges = (
+        task_hook.parameters.get("input_network", {}).get("edges", [])
+        if custom_edges
+        else []
+    )
+    ids_to_map = list(seeds)
+    if custom_nodes:
+        ids_to_map.extend(custom_nodes)
+    for edge in input_edges:
+        ids_to_map.extend([edge["from"], edge["to"]])
+    ids_by_input = _map_ids_to_graph_namespace(
+        ids_to_map, requested_id_space, reviewed
+    )
+
+    def graph_ids_for(values: list[object]) -> set[str]:
+        graph_ids = set()
+        for value in values:
+            clean_value = str(value).strip()
+            graph_ids.update(ids_by_input.get(clean_value.casefold(), set()))
+        return graph_ids
+
+    graph_seed_candidates = graph_ids_for(seeds)
+    # Read graph, target='protein' strips drug nodes and keeps only the PPI network.
+    g, _, _ = read_graph_tool_graph(
+        file_path, graph_seed_candidates, graph_id_space, sys.maxsize, target="protein"
+    )
 
     if custom_edges:
         if no_default_edges:
             g = remove_ppi_edges(g)
-        edges = task_hook.parameters.get("input_network", {}).get("edges", [])
-        g = add_edges(g, edges)
+        mapped_edges = []
+        for edge in input_edges:
+            sources = graph_ids_for([edge["from"]])
+            targets = graph_ids_for([edge["to"]])
+            mapped_edges.extend(
+                {"from": source, "to": target}
+                for source in sources
+                for target in targets
+            )
+        g = add_edges(g, mapped_edges)
 
     if custom_nodes:
-        g, seed_ids, _ = filter_proteins(g, custom_nodes, [], seeds)
-
-    # write the seed list to a newline separated file
-    # TODO: ensure that the seed list is in the specified namespace (otherwise map over)
-    seeds_file = work_dir / "seeds.txt"
-    with seeds_file.open("w") as f:
-        for seed in seeds:
-            f.write(f"{seed}\n")
+        mapped_nodes = graph_ids_for(list(custom_nodes))
+        g, _, _ = filter_proteins(g, mapped_nodes, [], graph_seed_candidates)
 
     # --- 2. Serialize graph to 2-column TSV edge list
     task_hook.set_progress(0.2, "Serializing network for robust-bias-aware")
 
     node_attr = "internal_id"
+    protein_nodes = {
+        str(g.vertex_properties[node_attr][vertex])
+        for vertex in g.vertices()
+        if g.vertex_properties["type"][vertex] == "protein"
+        and g.vertex_properties[node_attr][vertex]
+    }
     edges_seen = set()
     network_lines = []
 
-    for e in g.edges(): # for every edge: write out source and target into tsv once (tab separated edge list)
-        u = g.vertex_properties[node_attr][e.source()]
-        v = g.vertex_properties[node_attr][e.target()]
-        if not u or not v or u == v:
+    for e in g.edges():
+        if g.edge_properties["type"][e] != "protein-protein":
+            continue
+        u = str(g.vertex_properties[node_attr][e.source()])
+        v = str(g.vertex_properties[node_attr][e.target()])
+        if not u or not v or u == v or u not in protein_nodes or v not in protein_nodes:
             continue
         edge_key = (min(u, v), max(u, v))
         if edge_key not in edges_seen:
             edges_seen.add(edge_key)
             network_lines.append(f"{u}\t{v}\n")
 
+    network_tsv = "".join(network_lines)
+    network_node_ids = {node_id for edge in edges_seen for node_id in edge}
+    network_nodes_by_folded_id = {
+        node_id.casefold(): node_id for node_id in network_node_ids
+    }
+    valid_seeds = set()
+    missing_seeds = []
+    for seed in seeds:
+        clean_seed = str(seed).strip()
+        mapped_ids = ids_by_input.get(clean_seed.casefold(), set())
+        matching_ids = {
+            network_nodes_by_folded_id[node_id.casefold()]
+            for node_id in mapped_ids
+            if node_id.casefold() in network_nodes_by_folded_id
+        }
+        if matching_ids:
+            valid_seeds.update(matching_ids)
+        else:
+            missing_seeds.append(clean_seed)
+    if missing_seeds:
+        logger.warning(
+            "Skipping seeds not present in the selected PPI network: %s",
+            missing_seeds,
+        )
     if not network_lines:
         raise RuntimeError("No edges found in the active network to send to robust-bias-aware.")
+    if not valid_seeds:
+        raise ValueError("No supplied seeds are present in the selected PPI network.")
 
-    network_tsv = "".join(network_lines)
+    seeds_file = work_dir / "seeds.txt"
+    seeds_file.write_text(
+        "".join(f"{seed}\n" for seed in sorted(valid_seeds)),
+        encoding="utf-8",
+    )
 
     network_file = work_dir / "network.tsv"
-    with network_file.open("w") as f:
-        network_file.write_text(network_tsv)
+    network_file.write_text(network_tsv, encoding="utf-8")
 
     return seeds_file, network_file, namespace
+
 
 def read_seeds(path):
     """
