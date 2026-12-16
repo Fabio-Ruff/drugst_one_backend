@@ -1,4 +1,5 @@
 import logging
+import math
 import shutil
 import subprocess
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import graph_tool as gt
 from drugstone.settings import DEFAULTS
+from drugstone.util.property_calulations import calculate_properties_id_based
 from drugstone.util.query_db import query_proteins_by_identifier
 from tasks.task_hook import TaskHook
 from tasks.util.custom_network import add_edges, filter_proteins, remove_ppi_edges
@@ -33,6 +35,10 @@ _ROBUST_NAMESPACE_BY_ID_SPACE = {
     "entrez": "ENTREZ",
     # ROBUST does not accept Ensembl gene identifiers -> maps to GENE_SYMBOL, which is also used for graph namespace
     "ensg": "GENE_SYMBOL",
+    # now frontend passed values are already normalized in backend_tasks.py (via via identifier_map = {'ensembl': 'ensg', 'ncbigene': 'entrez'})
+    # but this is kept here for any direct backend calls (e.g. mock tests) that may use the original frontend values
+    "ensembl": "GENE_SYMBOL",
+    "ncbigene": "ENTREZ"
 }
 _ID_SPACE_BY_ROBUST_NAMESPACE = {
     "GENE_SYMBOL": "symbol",
@@ -43,13 +49,15 @@ _ID_SPACE_BY_ROBUST_NAMESPACE = {
 
 def _normalize_id_space(id_space: object) -> str:
     """Normalize the frontend identifiers to a common vocabulary that can be used for further mappings"""
-    # follows nf-core namespace mapping 
+    # follows nf-core namespace mapping and is extended with Drugstone front-end values
     if not isinstance(id_space, str):
         raise ValueError(f"Unsupported identifier namespace: {id_space!r}")
 
     normalized = id_space.strip().lower()
-    if normalized == "gene_symbol": # TODO: check if front-end can ever pass this
+    if normalized == "gene_symbol": # frontend probably does not use this, but keep for redundancy as used inside repo
         normalized = "symbol"
+    
+    # throw an error if there is not a recognized namespace in the task identifier
     if normalized not in _ROBUST_NAMESPACE_BY_ID_SPACE:
         raise ValueError(f"Unsupported identifier namespace: {id_space!r}")
     return normalized
@@ -152,8 +160,10 @@ def _map_ids_to_graph_namespace(
     if not clean_ids:
         return {}
 
+    # this is required as the underlying drugstone/util/query_db.py compares Ensembl IDs directly to passed set with uppercased values)!
+    uppercase_ids = {value.upper() for value in clean_ids}
     # this creates a lookup table for ENSEMBL gene identifiers to the graph namespace (e.g., symbols) -> follows first_neighbour.py
-    records, _ = query_proteins_by_identifier(clean_ids, id_space, reviewed)
+    records, _ = query_proteins_by_identifier(uppercase_ids, id_space, reviewed)
     mapped: dict[str, set[str]] = {}
     for record in records:
         graph_ids = record.get("symbol") or []
@@ -176,7 +186,7 @@ def _prepare_inputs(
     task_hook: TaskHook,
     work_dir: Path,
     seeds: list[object],
-) -> tuple[Path, Path, str]:
+) -> tuple[Path, Path, str, gt.Graph, str, bool, dict[str, set[str]]]:
     """Create the seed and network files expected by robust-bias-aware."""
     requested_id_space = _normalize_id_space(
         task_hook.parameters.get("config", {}).get("identifier", "symbol")
@@ -224,6 +234,17 @@ def _prepare_inputs(
     ids_by_input = _map_ids_to_graph_namespace(
         ids_to_map, requested_id_space, reviewed
     )
+    # this remembers the original user-provided Ensembl IDs for later retranslation of the ROBUST output back to Ensembl IDs
+    preferred_ensg_by_symbol: dict[str, set[str]] = {}
+    if requested_id_space == "ensg":
+        for value in ids_to_map:
+            clean_value = str(value).strip()
+            if not clean_value:
+                continue
+            for graph_id in ids_by_input.get(clean_value.casefold(), set()):
+                preferred_ensg_by_symbol.setdefault(graph_id.casefold(), set()).add(
+                    clean_value.upper()
+                )
 
     def graph_ids_for(values: list[object]) -> set[str]:
         graph_ids = set()
@@ -321,7 +342,15 @@ def _prepare_inputs(
     network_file = work_dir / "network.tsv"
     network_file.write_text(network_tsv, encoding="utf-8")
 
-    return seeds_file, network_file, namespace
+    return (
+        seeds_file,
+        network_file,
+        namespace,
+        g,
+        requested_id_space,
+        reviewed,
+        preferred_ensg_by_symbol,
+    )
 
 
 def _graph_value_to_json(value: object) -> object:
@@ -414,6 +443,134 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
         "network": {"nodes": node_ids, "edges": edges},
         "target_nodes": [node_id for node_id in node_ids if not is_seed[node_id]],
         "node_attributes": node_attributes,
+        "properties": robust_properties,
+    }
+
+
+def _translate_results_to_ensg(
+    results: dict,
+    reviewed: bool,
+    preferred_ensg_by_symbol: dict[str, set[str]],
+    original_seeds: list[object],
+) -> dict:
+    """Retranslate symbol-space ROBUST results back into Ensembl (ensg) identifiers."""
+    original_ensg_seeds = {
+        str(seed).strip().upper() for seed in original_seeds if seed and str(seed).strip()
+    }
+    symbol_nodes: list[str] = results["network"]["nodes"]
+    unmapped_symbols = {
+        node_id
+        for node_id in symbol_nodes
+        if node_id.casefold() not in preferred_ensg_by_symbol
+    }
+
+    db_ensg_by_symbol: dict[str, set[str]] = {}
+    if unmapped_symbols:
+        records, _ = query_proteins_by_identifier(unmapped_symbols, "symbol", reviewed)
+        for record in records:
+            symbols = record.get("symbol") or []
+            if not isinstance(symbols, (list, tuple, set)):
+                symbols = [symbols]
+            ensg_ids = record.get("ensg") or []
+            if not isinstance(ensg_ids, (list, tuple, set)):
+                ensg_ids = [ensg_ids]
+            clean_ensg_ids = {
+                str(ensg_id).strip().upper()
+                for ensg_id in ensg_ids
+                if ensg_id and str(ensg_id).strip()
+            }
+            if not clean_ensg_ids:
+                continue
+            for symbol in symbols:
+                if symbol and str(symbol).strip():
+                    db_ensg_by_symbol.setdefault(str(symbol).strip().casefold(), set()).update(
+                        clean_ensg_ids
+                    )
+
+    ensg_by_symbol: dict[str, list[str]] = {}
+    missing_symbols: list[str] = []
+    for symbol in symbol_nodes:
+        folded = symbol.casefold()
+        if folded in preferred_ensg_by_symbol:
+            ensg_by_symbol[symbol] = sorted(preferred_ensg_by_symbol[folded])
+        elif folded in db_ensg_by_symbol:
+            # Pick a single deterministic Ensembl ID for newly discovered symbols to match
+            # Drugst.One's one-node-per-identifier convention.
+            ensg_by_symbol[symbol] = [sorted(db_ensg_by_symbol[folded])[0]]
+        else:
+            missing_symbols.append(symbol)
+
+    if missing_symbols:
+        logger.warning(
+            "Skipping ROBUST output symbols without an Ensembl mapping: %s",
+            missing_symbols,
+        )
+
+    old_node_attributes = results.get("node_attributes", {})
+    old_is_seed = old_node_attributes.get("is_seed", {})
+    old_scores = old_node_attributes.get("scores")
+    old_properties = results.get("properties", {})
+
+    translated_nodes: list[str] = []
+    seen_nodes: set[str] = set()
+    translated_is_seed: dict[str, bool] = {}
+    translated_scores: dict[str, float] = {}
+    translated_properties: dict[str, dict[str, object]] = {}
+
+    for symbol in symbol_nodes:
+        mapped_ensgs = ensg_by_symbol.get(symbol)
+        if not mapped_ensgs:
+            continue
+        symbol_is_seed = bool(old_is_seed.get(symbol, False))
+        symbol_score = old_scores.get(symbol) if isinstance(old_scores, dict) else None
+        symbol_props = dict(old_properties.get(symbol, {}))
+        for ensg_id in mapped_ensgs:
+            ensg_is_seed = symbol_is_seed and (
+                not original_ensg_seeds or ensg_id in original_ensg_seeds
+            )
+            if ensg_id not in seen_nodes:
+                seen_nodes.add(ensg_id)
+                translated_nodes.append(ensg_id)
+                translated_is_seed[ensg_id] = ensg_is_seed
+                translated_properties[ensg_id] = dict(symbol_props)
+                if symbol_score is not None:
+                    translated_scores[ensg_id] = symbol_score
+            else:
+                translated_is_seed[ensg_id] = translated_is_seed[ensg_id] or ensg_is_seed
+                if symbol_score is not None:
+                    previous_score = translated_scores.get(ensg_id)
+                    if previous_score is None or symbol_score > previous_score:
+                        translated_scores[ensg_id] = symbol_score
+                        translated_properties[ensg_id] = dict(symbol_props)
+
+    edges_seen: set[tuple[str, str]] = set()
+    translated_edges: list[dict[str, str]] = []
+    for edge in results["network"]["edges"]:
+        sources = ensg_by_symbol.get(edge["from"], [])
+        targets = ensg_by_symbol.get(edge["to"], [])
+        for source in sources:
+            for target in targets:
+                if source == target:
+                    continue
+                edge_key = (min(source, target), max(source, target))
+                if edge_key not in edges_seen:
+                    edges_seen.add(edge_key)
+                    translated_edges.append({"from": source, "to": target})
+
+    translated_node_attributes: dict[str, object] = {
+        "node_types": {node_id: "protein" for node_id in translated_nodes},
+        "is_seed": translated_is_seed,
+    }
+    if isinstance(old_scores, dict):
+        translated_node_attributes["scores"] = translated_scores
+
+    return {
+        "network": {"nodes": translated_nodes, "edges": translated_edges},
+        "target_nodes": [
+            node_id for node_id in translated_nodes if not translated_is_seed[node_id]
+        ],
+        "node_attributes": translated_node_attributes,
+        "properties": translated_properties,
     }
 
 
@@ -443,7 +600,7 @@ def robust_bias(task_hook: TaskHook):
         #- everything else: An edge list
     # output file is created in a temporary directory and passed to the tool, then parsed and returned to the frontend via task_hook.set_results()
 
-    #TODO: after implementation of basic features with defaults, clarify if these options should also be available to user frontend
+    # these options should also be available to user frontend
     ## Optional arguments:
 
     # --network NETWORK
@@ -543,11 +700,12 @@ def robust_bias(task_hook: TaskHook):
     # Note: We probably do not want to expose this parameter to the user.
     num_threads = task_hook.parameters.get("num_threads", 1)
     if gt.openmp_enabled():
-            gt.openmp_set_num_threads(num_threads)
+        gt.openmp_set_num_threads(num_threads)
 
     # the dataset selection of the user what the user targets
     ppi_dataset = _normalize_dataset(task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi", "NeDRex"))
     pdi_dataset = _normalize_dataset(task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi", "NeDRex"))
+    calculate_properties = task_hook.parameters.get("config", {}).get("calculate_properties", False)
 
     conda = shutil.which("conda")
     if conda is None:
@@ -559,7 +717,15 @@ def robust_bias(task_hook: TaskHook):
         work_dir = Path(temp_dir)
 
         # load the selected network and seeds (including namespace mapping) into temporary files
-        seeds_file, network_file, namespace = _prepare_inputs(task_hook, work_dir, seeds)
+        (
+            seeds_file,
+            network_file,
+            namespace,
+            g,
+            requested_id_space,
+            reviewed,
+            preferred_ensg_by_symbol,
+        ) = _prepare_inputs(task_hook, work_dir, seeds)
         output_file = work_dir / "robust-bias.graphml"
 
         task_hook.set_progress(0.3, "Running the robust-bias-aware tool")
@@ -611,6 +777,15 @@ def robust_bias(task_hook: TaskHook):
         for node_id, robust_node_props in results.get("properties", {}).items():
             properties.setdefault(node_id, {}).update(robust_node_props)
         results["properties"] = properties
+
+        if requested_id_space == "ensg":
+            results = _translate_results_to_ensg(
+                results,
+                reviewed,
+                preferred_ensg_by_symbol,
+                seeds,
+            )
+
         results.update({
             "parameters": task_hook.parameters,
             "gene_interaction_dataset": ppi_dataset,
