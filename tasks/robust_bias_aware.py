@@ -376,22 +376,32 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
         node_id: bool(is_seed_property[vertex])
         for node_id, vertex in zip(node_ids, vertices)
     }
-    node_attributes = {
+    node_attributes: dict[str, object] = {
         "node_types": {node_id: "protein" for node_id in node_ids},
         "is_seed": is_seed,
     }
-    for property_name in (
-        "significance",
-        "nrOfOccurrences",
-        "connected_components_id",
-        "trees",
-    ):
+    # Store ROBUST vertex properties under result["properties"] so result_view()
+    # merges them onto each node's properties dict for frontend pruning.
+    robust_properties: dict[str, dict[str, object]] = {
+        node_id: {} for node_id in node_ids
+    }
+    for property_name in _ROBUST_PROPERTY_NAMES:
         if property_name in vertex_properties:
             property_map = vertex_properties[property_name]
-            node_attributes[property_name] = {
-                node_id: _graph_value_to_json(property_map[vertex])
-                for node_id, vertex in zip(node_ids, vertices)
-            }
+            for node_id, vertex in zip(node_ids, vertices):
+                value = _graph_value_to_json(property_map[vertex])
+                if property_name == "trees" and isinstance(value, list):
+                    value = ", ".join(str(item) for item in value)
+                robust_properties[node_id][property_name] = value
+
+    # Expose ROBUST significance as standard Drugst.One scores so result_view()
+    # attaches it to node["score"] for ranking and display in the protein table.
+    if "significance" in vertex_properties:
+        significance_map = vertex_properties["significance"]
+        node_attributes["scores"] = {
+            node_id: float(_graph_value_to_json(significance_map[vertex]))
+            for node_id, vertex in zip(node_ids, vertices)
+        }
 
     edges = [
         {
@@ -591,6 +601,16 @@ def robust_bias(task_hook: TaskHook):
         task_hook.set_progress(0.9, "Parsing robust-bias-aware results")
 
         results = _parse_output(output_file, seeds_file)
+        # before retranslatiion of Ensembl IDs, this calculates properties and merges ROBUST outputs for frontend availability (pruning, table, etc...)
+        properties = calculate_properties_id_based(
+            results["network"]["nodes"],
+            g,
+            results["network"]["edges"],
+            calculate_properties,
+        )
+        for node_id, robust_node_props in results.get("properties", {}).items():
+            properties.setdefault(node_id, {}).update(robust_node_props)
+        results["properties"] = properties
         results.update({
             "parameters": task_hook.parameters,
             "gene_interaction_dataset": ppi_dataset,
