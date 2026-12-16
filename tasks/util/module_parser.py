@@ -9,7 +9,9 @@ import csv
 import logging
 import sys
 import os
-import graph_tool.all as gt
+# this imports the graph tool and util library separately to avoid overhead (and replaced len(g) with g.num_vertices() as is standard for drugstone)
+import graph_tool as gt
+import graph_tool.util as gtu
 from pathlib import Path
 
 logger = logging.getLogger()
@@ -22,14 +24,14 @@ def filter_diamond(g, module, filter_column, seeds):
     with open(module, "r") as file:
         reader = csv.DictReader(file, lineterminator="\n", delimiter="\t")
         for row in reader:
-            v = gt.find_vertex(g, g.vp.name, row["DIAMOnD_node"])[0]
+            v = gtu.find_vertex(g, g.vp.name, row["DIAMOnD_node"])[0]
             g.vp["rank"][v] = row["#rank"]
             g.vp["p_hyper"][v] = row["p_hyper"]
             g.vp[filter_column][v] = True
 
         # add seed genes
         for seed in seeds:
-            v = gt.find_vertex(g, g.vp.name, seed)
+            v = gtu.find_vertex(g, g.vp.name, seed)
             if v:
                 g.vp[filter_column][v[0]] = True
             else:
@@ -51,7 +53,7 @@ def filter_domino(g, module, filter_column):
                 id.strip("entrez.") for id in line.strip("[]\n").split(", ")
             ]
             for node in module_nodes:
-                v = gt.find_vertex(g, g.vp.name, node)[0]
+                v = gtu.find_vertex(g, g.vp.name, node)[0]
                 g.vp[filter_column][v] = True
                 g.vp["submodule"][v] = submodule_id
     return g
@@ -67,7 +69,7 @@ def filter_robust(g, module, filter_column):
         del g.ep["_graphml_edge_id"]
     g.vp[filter_column] = g.new_vertex_property("bool")
     g.vp[filter_column].a = gt.PropertyArray(
-        np.ones(len(g), dtype=np.uint8), g.vp[filter_column]
+        np.ones(g.num_vertices(), dtype=np.uint8), g.vp[filter_column]
     )
     return g
 
@@ -78,7 +80,7 @@ def filter_rwr(g, module, filter_column):
     with open(module, "r") as file:
         reader = csv.DictReader(file, lineterminator="\n", delimiter="\t")
         for row in reader:
-            v = gt.find_vertex(g, g.vp.name, row["RWR_node"])[0]
+            v = gtu.find_vertex(g, g.vp.name, row["RWR_node"])[0]
             g.vp["rank"][v] = row["#rank"]
             g.vp["visiting_probability"][v] = row["visiting_probability"]
             g.vp[filter_column][v] = True
@@ -101,7 +103,8 @@ def filter_g(g, tool, module, seeds):
         g = filter_rwr(g, module, filter_column)
     else:
         logger.critical(f"Unknown tool: {tool}")
-        sys.exit(1)
+        # this should not happend with frontend tied calls, but ValueError can be caught for task status updates instead of SystemExit!
+        raise ValueError(f"Unknown tool: {tool}")
     g.set_vertex_filter(g.vp[filter_column])
     g.purge_vertices()
     g.clear_filters()
