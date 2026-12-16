@@ -18,6 +18,13 @@ from tasks.util.module_parser import parse_module
 CONDA_ENV_NAME = "robust_bias_aware"
 TOOL_EXECUTABLE = "robust-bias-aware"
 TOOL_TIMEOUT_SECONDS = 25 * 60
+ALLOWED_STUDY_BIAS_SCORES = ("NONE", "BAIT_USAGE", "STUDY_ATTENTION")
+_ROBUST_PROPERTY_NAMES = (
+    "significance",
+    "nrOfOccurrences",
+    "connected_components_id",
+    "trees",
+)
 logger = logging.getLogger(__name__)
 
 _ROBUST_NAMESPACE_BY_ID_SPACE = {
@@ -65,6 +72,72 @@ def _normalize_dataset(
     if isinstance(dataset, dict):
         return dataset
     raise ValueError(f"Unsupported dataset configuration: {dataset!r}")
+
+
+def _validate_unit_float(
+    name: str,
+    value: object,
+    *,
+    min_inclusive: bool = True,
+) -> float:
+    """Validate that a parameter is a finite float in [0, 1] or (0, 1]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"Invalid parameter '{name}': expected a number, got {value!r}."
+        )
+    numeric = float(value)
+    lower_ok = numeric >= 0.0 if min_inclusive else numeric > 0.0
+    if not math.isfinite(numeric) or not lower_ok or numeric > 1.0:
+        interval = "[0, 1]" if min_inclusive else "(0, 1]"
+        raise ValueError(
+            f"Invalid parameter '{name}': expected a finite number in {interval}, got {value!r}."
+        )
+    return numeric
+
+
+def _validate_parameters(
+    alpha: object,
+    beta: object,
+    num_trees: object,
+    tau: object,
+    study_bias_scores: object,
+    gamma: object,
+    num_threads: object,
+) -> tuple[float, float, int, float, str, float, int]:
+    """Validate ROBUST-bias-aware parameters strictly before launching the CLI tool."""
+    validated_alpha = _validate_unit_float("alpha", alpha, min_inclusive=True)
+    validated_beta = _validate_unit_float("beta", beta, min_inclusive=True)
+    if isinstance(num_trees, bool) or not isinstance(num_trees, int) or num_trees <= 0:
+        raise ValueError(
+            f"Invalid parameter 'num_trees': expected a positive integer, got {num_trees!r}."
+        )
+    validated_tau = _validate_unit_float("tau", tau, min_inclusive=False)
+    if not isinstance(study_bias_scores, str):
+        raise ValueError(
+            "Invalid parameter 'study_bias_scores': expected one of "
+            f"{', '.join(ALLOWED_STUDY_BIAS_SCORES)}, got {study_bias_scores!r}."
+        )
+    validated_study_bias = study_bias_scores.strip()
+    if validated_study_bias not in ALLOWED_STUDY_BIAS_SCORES:
+        raise ValueError(
+            f"Invalid parameter 'study_bias_scores': {study_bias_scores!r}. "
+            f"Expected one of {', '.join(ALLOWED_STUDY_BIAS_SCORES)} "
+            "(custom CSV file paths are not supported)."
+        )
+    validated_gamma = _validate_unit_float("gamma", gamma, min_inclusive=True)
+    if isinstance(num_threads, bool) or not isinstance(num_threads, int) or num_threads <= 0:
+        raise ValueError(
+            f"Invalid parameter 'num_threads': expected a positive integer, got {num_threads!r}."
+        )
+    return (
+        validated_alpha,
+        validated_beta,
+        num_trees,
+        validated_tau,
+        validated_study_bias,
+        validated_gamma,
+        num_threads,
+    )
 
 
 def _map_ids_to_graph_namespace(
@@ -435,8 +508,24 @@ def robust_bias(task_hook: TaskHook):
         # (gamma=0) disables study bias correction, (gamma=1) means that the study bias data is being fully leveraged
     gamma = task_hook.parameters.get("gamma", 1.0)
 
-    # TODO: for now assumed that these are either passed by frontend or configured in source, check before pushing!
-
+    # these parameters are specified and validated by the frontend, but additional backend validation at task endpoint with the above valid ranges
+    (
+        alpha,
+        beta,
+        num_trees,
+        tau,
+        study_bias_scores,
+        gamma,
+        num_threads,
+    ) = _validate_parameters(
+        alpha=alpha,
+        beta=beta,
+        num_trees=num_trees,
+        tau=tau,
+        study_bias_scores=study_bias_scores,
+        gamma=gamma,
+        num_threads=num_threads,
+    )
     # Type: int.
     # Semantics: Number of threads used for running the analysis (if using gt with OpenMP support)
     # Example: 1.
