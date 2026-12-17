@@ -11,6 +11,7 @@ import graph_tool as gt
 from drugstone.settings import DEFAULTS
 from drugstone.util.property_calulations import calculate_properties_id_based
 from drugstone.util.query_db import query_proteins_by_identifier
+from tasks import task_hook
 from tasks.task_hook import TaskHook
 from tasks.util.custom_network import add_edges, filter_proteins, remove_ppi_edges
 from tasks.util.read_graph_tool_graph import read_graph_tool_graph
@@ -54,8 +55,14 @@ def _normalize_id_space(id_space: object) -> str:
         raise ValueError(f"Unsupported identifier namespace: {id_space!r}")
 
     normalized = id_space.strip().lower()
-    if normalized == "gene_symbol": # frontend probably does not use this, but keep for redundancy as used inside repo
+    if normalized == "gene_symbol": # frontend does not use this, but keep for redundancy as used inside repo
         normalized = "symbol"
+    # now frontend passed values are already normalized in backend_tasks.py (via via identifier_map = {'ensembl': 'ensg', 'ncbigene': 'entrez'})
+    # but this is kept here for any direct backend calls (e.g. mock tests) that may use the original frontend values
+    elif normalized == "ensembl":
+        normalized = "ensg"
+    elif normalized == "ncbigene":
+        normalized = "entrez"
     
     # throw an error if there is not a recognized namespace in the task identifier
     if normalized not in _ROBUST_NAMESPACE_BY_ID_SPACE:
@@ -110,8 +117,7 @@ def _validate_parameters(
     tau: object,
     study_bias_scores: object,
     gamma: object,
-    num_threads: object,
-) -> tuple[float, float, int, float, str, float, int]:
+) -> tuple[float, float, int, float, str, float]:
     """Validate ROBUST-bias-aware parameters strictly before launching the CLI tool."""
     validated_alpha = _validate_unit_float("alpha", alpha, min_inclusive=True)
     validated_beta = _validate_unit_float("beta", beta, min_inclusive=True)
@@ -133,10 +139,6 @@ def _validate_parameters(
             "(custom CSV file paths are not supported)."
         )
     validated_gamma = _validate_unit_float("gamma", gamma, min_inclusive=True)
-    if isinstance(num_threads, bool) or not isinstance(num_threads, int) or num_threads <= 0:
-        raise ValueError(
-            f"Invalid parameter 'num_threads': expected a positive integer, got {num_threads!r}."
-        )
     return (
         validated_alpha,
         validated_beta,
@@ -144,7 +146,6 @@ def _validate_parameters(
         validated_tau,
         validated_study_bias,
         validated_gamma,
-        num_threads,
     )
 
 
@@ -160,7 +161,7 @@ def _map_ids_to_graph_namespace(
     if not clean_ids:
         return {}
 
-    # this is required as the underlying drugstone/util/query_db.py compares Ensembl IDs directly to passed set with uppercased values)!
+    # the uppercase is required as the underlying drugstone/util/query_db.py compares Ensembl IDs directly to passed set with uppercased values)!
     uppercase_ids = {value.upper() for value in clean_ids}
     # this creates a lookup table for ENSEMBL gene identifiers to the graph namespace (e.g., symbols) -> follows first_neighbour.py
     records, _ = query_proteins_by_identifier(uppercase_ids, id_space, reviewed)
@@ -188,24 +189,19 @@ def _prepare_inputs(
     seeds: list[object],
 ) -> tuple[Path, Path, str, gt.Graph, str, bool, dict[str, set[str]]]:
     """Create the seed and network files expected by robust-bias-aware."""
-    requested_id_space = _normalize_id_space(
-        task_hook.parameters.get("config", {}).get("identifier", "symbol")
-    )
+
+    task_hook.set_progress(0.1, "Loading active network")
+    # --- 1 select the identifier namespace of the current network and map to available tool namespaces (ROBUST only accepts symbols, entrez, uniprot)
+    requested_id_space = _normalize_id_space(task_hook.parameters.get("config", {}).get("identifier", "symbol"))
     namespace = _map_identifier(requested_id_space)
     # Ensembl IDs are not supported by ROBUST and the precomputed graphs use only (symbol, entrez, uniprot) namespaces, so we map Ensembl IDs to symbols before loading the graph
     graph_id_space = _ID_SPACE_BY_ROBUST_NAMESPACE[namespace]
 
-    # write the network to a file (implementation following keypathwayminer_task.py, with PPI edge network filtering)
-    # frontend dataset selection which specifies mapping to local .gt graph file
+    # --- 2 load graph from frontend dataset selection which specifies mapping to local .gt graph file
     reviewed = task_hook.parameters.get("config", {}).get("reviewed", False)
-    ppi_dataset = _normalize_dataset(
-        task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi", "NeDRex")
-    )
-    pdi_dataset = _normalize_dataset(
-        task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi", "NeDRex")
-    )
-
-    # TODO: ENSEMBL .gt files would be available on full backend build (comment out NeDReX due to failure) -> rethink: common namespace for all graphs (as robust tool does still not accept ENSEMBLE?)
+    ppi_dataset = _normalize_dataset(task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi"))
+    pdi_dataset = _normalize_dataset(task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi"))
+    # loads the precomputed graph file withe the ROBUST mapped identifier namespace (requires translation and retranslation of IDs)
     filename = f"{graph_id_space}_{ppi_dataset['name']}-{pdi_dataset['name']}"
     if ppi_dataset.get("licenced") or pdi_dataset.get("licenced"):
         filename += "_licenced"
@@ -215,8 +211,8 @@ def _prepare_inputs(
 
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"Network file not found: {file_path}")
-
-    # Map identifiers before loading the graph: ENSG seeds map to graph symbols.
+    
+    # --- 3 Select seeds and active network nodes plus mapping of identifiers before loading the graph: ENSG seeds map to graph symbols
     custom_edges = task_hook.parameters.get("custom_edges", False)
     no_default_edges = task_hook.parameters.get("exclude_drugstone_ppi_edges", False)
     custom_nodes = task_hook.parameters.get("network_nodes", False)
@@ -230,10 +226,8 @@ def _prepare_inputs(
         ids_to_map.extend(custom_nodes)
     for edge in input_edges:
         ids_to_map.extend([edge["from"], edge["to"]])
-    # all seeds and custom nodes/edges are mapped to the graph namespace (e.g., symbols) before loading the graph
-    ids_by_input = _map_ids_to_graph_namespace(
-        ids_to_map, requested_id_space, reviewed
-    )
+    # all ENSEMBLE/ENSG seeds and custom nodes/edges are mapped to the default symbol graph namespace before loading the graph
+    ids_by_input = _map_ids_to_graph_namespace(ids_to_map, requested_id_space, reviewed)
     # this remembers the original user-provided Ensembl IDs for later retranslation of the ROBUST output back to Ensembl IDs
     preferred_ensg_by_symbol: dict[str, set[str]] = {}
     if requested_id_space == "ensg":
@@ -254,7 +248,7 @@ def _prepare_inputs(
         return graph_ids
 
     graph_seed_candidates = graph_ids_for(seeds)
-    # Read graph, target='protein' strips drug nodes and keeps only the PPI network.
+    # read graph, target='protein' strips drug nodes and keeps only the PPI network
     g, _, _ = read_graph_tool_graph(
         file_path, graph_seed_candidates, graph_id_space, sys.maxsize, target="protein"
     )
@@ -277,9 +271,8 @@ def _prepare_inputs(
         mapped_nodes = graph_ids_for(list(custom_nodes))
         g, _, _ = filter_proteins(g, mapped_nodes, [], graph_seed_candidates)
 
-    # --- 2. Serialize graph to 2-column TSV edge list
     task_hook.set_progress(0.2, "Serializing network for robust-bias-aware")
-
+    # --- 4. Serialize graph to 2-column TSV edge list
     node_attr = "internal_id"
     protein_nodes = {
         str(g.vertex_properties[node_attr][vertex])
@@ -333,12 +326,13 @@ def _prepare_inputs(
     if not valid_seeds:
         raise ValueError("No supplied seeds are present in the selected PPI network.")
 
+    task_hook.set_progress(0.3, "Writing tool input files")
+    # --- 5 write the network to a file (implementation followed keypathwayminer_task.py, with PPI edge network filtering)
     seeds_file = work_dir / "seeds.txt"
     seeds_file.write_text(
         "".join(f"{seed}\n" for seed in sorted(valid_seeds)),
         encoding="utf-8",
     )
-
     network_file = work_dir / "network.tsv"
     network_file.write_text(network_tsv, encoding="utf-8")
 
@@ -409,8 +403,7 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
         "node_types": {node_id: "protein" for node_id in node_ids},
         "is_seed": is_seed,
     }
-    # Store ROBUST vertex properties under result["properties"] so result_view()
-    # merges them onto each node's properties dict for frontend pruning.
+    # Store ROBUST vertex properties under result["properties"] so result_view()merges them onto each node's properties dict for frontend availability
     robust_properties: dict[str, dict[str, object]] = {
         node_id: {} for node_id in node_ids
     }
@@ -423,8 +416,7 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
                     value = ", ".join(str(item) for item in value)
                 robust_properties[node_id][property_name] = value
 
-    # Expose ROBUST significance as standard Drugst.One scores so result_view()
-    # attaches it to node["score"] for ranking and display in the protein table.
+    # Expose ROBUST significance as standard Drugst.One scores so result_view() attaches it to node["score"] for ranking and display in the protein table
     if "significance" in vertex_properties:
         significance_map = vertex_properties["significance"]
         node_attributes["scores"] = {
@@ -494,8 +486,7 @@ def _translate_results_to_ensg(
         if folded in preferred_ensg_by_symbol:
             ensg_by_symbol[symbol] = sorted(preferred_ensg_by_symbol[folded])
         elif folded in db_ensg_by_symbol:
-            # Pick a single deterministic Ensembl ID for newly discovered symbols to match
-            # Drugst.One's one-node-per-identifier convention.
+            # pick a single deterministic Ensembl ID for newly discovered symbols to match Drugst.One's one-node-per-identifier convention.
             ensg_by_symbol[symbol] = [sorted(db_ensg_by_symbol[folded])[0]]
         else:
             missing_symbols.append(symbol)
@@ -683,7 +674,6 @@ def robust_bias(task_hook: TaskHook):
         tau,
         study_bias_scores,
         gamma,
-        num_threads,
     ) = _validate_parameters(
         alpha=alpha,
         beta=beta,
@@ -691,16 +681,13 @@ def robust_bias(task_hook: TaskHook):
         tau=tau,
         study_bias_scores=study_bias_scores,
         gamma=gamma,
-        num_threads=num_threads,
     )
     # Type: int.
     # Semantics: Number of threads used for running the analysis (if using gt with OpenMP support)
     # Example: 1.
     # Reasonable default: 1.
     # Note: We probably do not want to expose this parameter to the user.
-    num_threads = task_hook.parameters.get("num_threads", 1)
-    if gt.openmp_enabled():
-        gt.openmp_set_num_threads(num_threads)
+    # excluded for now as the robust-bias-aware tool does not support multithreading and the graph-tool library is compiled without OpenMP support in the Docker container
 
     # the dataset selection of the user what the user targets
     ppi_dataset = _normalize_dataset(task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi", "NeDRex"))
@@ -715,8 +702,7 @@ def robust_bias(task_hook: TaskHook):
 
     with tempfile.TemporaryDirectory(prefix="robust-bias-") as temp_dir:
         work_dir = Path(temp_dir)
-
-        # load the selected network and seeds (including namespace mapping) into temporary files
+        # write out the selected network and seeds (including namespace mapping) into temporary files
         (
             seeds_file,
             network_file,
@@ -726,9 +712,9 @@ def robust_bias(task_hook: TaskHook):
             reviewed,
             preferred_ensg_by_symbol,
         ) = _prepare_inputs(task_hook, work_dir, seeds)
-        output_file = work_dir / "robust-bias.graphml"
 
-        task_hook.set_progress(0.3, "Running the robust-bias-aware tool")
+        task_hook.set_progress(0.4, "Running the robust-bias-aware tool")
+        output_file = work_dir / "robust-bias.graphml"
         command = [
             conda, "run", "--no-capture-output", "--name", CONDA_ENV_NAME, "--", # explicit conda end necessary: as short name "-n" is used for both conda and tool command
             TOOL_EXECUTABLE,
