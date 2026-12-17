@@ -49,6 +49,8 @@ def filter_domino(g, module, filter_column):
     with open(module, "r") as file:
         for line in file:
             submodule_id += 1
+            # TODO: str.strip("entrez.") strips any character in {'e','n','t','r','z','.'} from both ends
+            # rather than only the literal prefix; replace with id.removeprefix("entrez.") before integrating DOMINO.
             module_nodes = [
                 id.strip("entrez.") for id in line.strip("[]\n").split(", ")
             ]
@@ -92,19 +94,20 @@ def filter_g(g, tool, module, seeds):
     Filters a graph_tools Graph object based on a module of a given tool.
     """
     filter_column = "keep"
-    g.vp[filter_column] = g.new_vertex_property("bool")
-    if tool == "diamond":
-        g = filter_diamond(g, module, filter_column, seeds)
-    elif tool == "domino":
-        g = filter_domino(g, module, filter_column)
-    elif tool == "robust" or tool == "robust_bias_aware":
+    if tool in ("robust", "robust_bias_aware"):
         g = filter_robust(g, module, filter_column)
-    elif tool == "rwr":
-        g = filter_rwr(g, module, filter_column)
     else:
-        logger.critical(f"Unknown tool: {tool}")
-        # this should not happend with frontend tied calls, but ValueError can be caught for task status updates instead of SystemExit!
-        raise ValueError(f"Unknown tool: {tool}")
+        g.vp[filter_column] = g.new_vertex_property("bool")
+        if tool == "diamond":
+            g = filter_diamond(g, module, filter_column, seeds)
+        elif tool == "domino":
+            g = filter_domino(g, module, filter_column)
+        elif tool == "rwr":
+            g = filter_rwr(g, module, filter_column)
+        else:
+            logger.critical(f"Unknown tool: {tool}")
+            # this should not happend with frontend tied calls, but ValueError can be caught for task status updates instead of SystemExit!
+            raise ValueError(f"Unknown tool: {tool}")
     g.set_vertex_filter(g.vp[filter_column])
     g.purge_vertices()
     g.clear_filters()
@@ -140,21 +143,28 @@ def read_seeds(path):
     return set(seeds)
 
 
-def parse_module(file_in, tool, module, seeds_path, output):
-    stem = Path(file_in).stem
-    extension = Path(file_in).suffix
-    logger.debug(f"{stem=}")
-    logger.debug(f"{extension=}")
+def parse_module(file_in, tool, module, seeds_path, output=None):
+    # robust_bias_aware (later ROBUST) load their own GraphML module directly inside filter_robust(),
+    # so skip loading file_in upfront to avoid reading the graph twice.
+    if tool in ("robust", "robust_bias_aware"):
+        g = None
+    else:
+        stem = Path(file_in).stem
+        extension = Path(file_in).suffix
+        logger.debug(f"{stem=}")
+        logger.debug(f"{extension=}")
 
-    g = load(file_in=file_in, extension=extension)
-    logger.debug(f"{g=}")
+        g = load(file_in=file_in, extension=extension)
+        logger.debug(f"{g=}")
 
     seeds = read_seeds(seeds_path)
     logger.debug(f"{seeds=}")
 
     g = filter_g(g, tool, module, seeds)
     g = mark_seeds(g, seeds)
-    g.save(output)
+    if output is not None:
+        g.save(output)
+    return g
 
 
 def parse_args(argv=None):

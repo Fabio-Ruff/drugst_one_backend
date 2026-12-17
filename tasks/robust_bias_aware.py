@@ -397,15 +397,12 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
     if not seeds_file.is_file():
         raise FileNotFoundError(f"ROBUST seed file not found: {seeds_file}")
 
-    parsed_output = output_file.with_name(f"{output_file.stem}-parsed.graphml")
-    parse_module(
+    graph = parse_module(
         file_in=output_file,
         tool="robust_bias_aware",
         module=output_file,
         seeds_path=seeds_file,
-        output=str(parsed_output),
     )
-    graph = gt.load_graph(str(parsed_output))
     vertex_properties = graph.vertex_properties
     missing_properties = {"name", "is_seed"}.difference(vertex_properties)
     if missing_properties:
