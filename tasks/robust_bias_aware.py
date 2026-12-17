@@ -11,7 +11,6 @@ import graph_tool as gt
 from drugstone.settings import DEFAULTS
 from drugstone.util.property_calulations import calculate_properties_id_based
 from drugstone.util.query_db import query_proteins_by_identifier
-from tasks import task_hook
 from tasks.task_hook import TaskHook
 from tasks.util.custom_network import add_edges, filter_proteins, remove_ppi_edges
 from tasks.util.read_graph_tool_graph import read_graph_tool_graph
@@ -21,6 +20,7 @@ from tasks.util.module_parser import parse_module
 CONDA_ENV_NAME = "robust_bias_aware"
 TOOL_EXECUTABLE = "robust-bias-aware"
 TOOL_TIMEOUT_SECONDS = 25 * 60
+UPPER_TREE_REQUEST_CAP = 500
 ALLOWED_STUDY_BIAS_SCORES = ("NONE", "BAIT_USAGE", "STUDY_ATTENTION")
 _ROBUST_PROPERTY_NAMES = (
     "significance",
@@ -121,9 +121,15 @@ def _validate_parameters(
     """Validate ROBUST-bias-aware parameters strictly before launching the CLI tool."""
     validated_alpha = _validate_unit_float("alpha", alpha, min_inclusive=True)
     validated_beta = _validate_unit_float("beta", beta, min_inclusive=True)
-    if isinstance(num_trees, bool) or not isinstance(num_trees, int) or num_trees <= 0:
+    if (
+        isinstance(num_trees, bool)
+        or not isinstance(num_trees, int)
+        or num_trees <= 0
+        or num_trees > UPPER_TREE_REQUEST_CAP
+    ):
         raise ValueError(
-            f"Invalid parameter 'num_trees': expected a positive integer, got {num_trees!r}."
+            f"Invalid parameter 'num_trees': expected an integer in [1, {UPPER_TREE_REQUEST_CAP}], "
+            f"got {num_trees!r}."
         )
     validated_tau = _validate_unit_float("tau", tau, min_inclusive=False)
     if not isinstance(study_bias_scores, str):
@@ -187,20 +193,21 @@ def _prepare_inputs(
     task_hook: TaskHook,
     work_dir: Path,
     seeds: list[object],
+    ppi_dataset: dict[str, object],
+    pdi_dataset: dict[str, object],
 ) -> tuple[Path, Path, str, gt.Graph, str, bool, dict[str, set[str]]]:
     """Create the seed and network files expected by robust-bias-aware."""
 
     task_hook.set_progress(0.1, "Loading active network")
+    config = task_hook.parameters.get("config") or {}
     # --- 1 select the identifier namespace of the current network and map to available tool namespaces (ROBUST only accepts symbols, entrez, uniprot)
-    requested_id_space = _normalize_id_space(task_hook.parameters.get("config", {}).get("identifier", "symbol"))
+    requested_id_space = _normalize_id_space(config.get("identifier") or "symbol")
     namespace = _map_identifier(requested_id_space)
-    # Ensembl IDs are not supported by ROBUST and the precomputed graphs use only (symbol, entrez, uniprot) namespaces, so we map Ensembl IDs to symbols before loading the graph
+    # Ensembl IDs are not supported by ROBUST namespaces (symbol, entrez, uniprot), so we map Ensembl IDs to symbols before loading the graph
     graph_id_space = _ID_SPACE_BY_ROBUST_NAMESPACE[namespace]
 
     # --- 2 load graph from frontend dataset selection which specifies mapping to local .gt graph file
-    reviewed = task_hook.parameters.get("config", {}).get("reviewed", False)
-    ppi_dataset = _normalize_dataset(task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi"))
-    pdi_dataset = _normalize_dataset(task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi"))
+    reviewed = bool(config.get("reviewed", False))
     # loads the precomputed graph file withe the ROBUST mapped identifier namespace (requires translation and retranslation of IDs)
     filename = f"{graph_id_space}_{ppi_dataset['name']}-{pdi_dataset['name']}"
     if ppi_dataset.get("licenced") or pdi_dataset.get("licenced"):
@@ -213,11 +220,12 @@ def _prepare_inputs(
         raise FileNotFoundError(f"Network file not found: {file_path}")
     
     # --- 3 Select seeds and active network nodes plus mapping of identifiers before loading the graph: ENSG seeds map to graph symbols
-    custom_edges = task_hook.parameters.get("custom_edges", False)
-    no_default_edges = task_hook.parameters.get("exclude_drugstone_ppi_edges", False)
-    custom_nodes = task_hook.parameters.get("network_nodes", False)
+    custom_edges = bool(task_hook.parameters.get("custom_edges", False))
+    no_default_edges = bool(task_hook.parameters.get("exclude_drugstone_ppi_edges", False))
+    custom_nodes = task_hook.parameters.get("network_nodes") or False
+    input_network = task_hook.parameters.get("input_network") or {}
     input_edges = (
-        task_hook.parameters.get("input_network", {}).get("edges", [])
+        input_network.get("edges") or []
         if custom_edges
         else []
     )
@@ -226,6 +234,13 @@ def _prepare_inputs(
         ids_to_map.extend(custom_nodes)
     for edge in input_edges:
         ids_to_map.extend([edge["from"], edge["to"]])
+    # for ensemble, also include unselected nodes already in input_network so retranslation (prefers their existing IDs...)
+    if requested_id_space == "ensg":
+        for node in input_network.get("nodes") or []:
+            if isinstance(node, dict):
+                node_id = node.get("id")
+                if node_id:
+                    ids_to_map.append(node_id)
     # all ENSEMBLE/ENSG seeds and custom nodes/edges are mapped to the default symbol graph namespace before loading the graph
     ids_by_input = _map_ids_to_graph_namespace(ids_to_map, requested_id_space, reviewed)
     # this remembers the original user-provided Ensembl IDs for later retranslation of the ROBUST output back to Ensembl IDs
@@ -350,6 +365,8 @@ def _prepare_inputs(
 def _graph_value_to_json(value: object) -> object:
     """Convert graph-tool property values into JSON-compatible Python values."""
     if value is None or isinstance(value, (str, int, float, bool)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
         return value
     if isinstance(value, bytes):
         return value.decode("utf-8")
@@ -360,6 +377,17 @@ def _graph_value_to_json(value: object) -> object:
     if hasattr(value, "item"):
         return _graph_value_to_json(value.item())
     raise TypeError(f"Unsupported GraphML property value: {type(value).__name__}")
+
+
+def _parse_finite_float(value: object) -> float | None:
+    """Parse a scalar property value as a finite float, returning None for missing/NaN/NA values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
 
 
 def _parse_output(output_file: Path, seeds_file: Path) -> dict:
@@ -412,6 +440,8 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
             property_map = vertex_properties[property_name]
             for node_id, vertex in zip(node_ids, vertices):
                 value = _graph_value_to_json(property_map[vertex])
+                if value is None:
+                    continue
                 if property_name == "trees" and isinstance(value, list):
                     value = ", ".join(str(item) for item in value)
                 robust_properties[node_id][property_name] = value
@@ -419,10 +449,14 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
     # Expose ROBUST significance as standard Drugst.One scores so result_view() attaches it to node["score"] for ranking and display in the protein table
     if "significance" in vertex_properties:
         significance_map = vertex_properties["significance"]
-        node_attributes["scores"] = {
-            node_id: float(_graph_value_to_json(significance_map[vertex]))
-            for node_id, vertex in zip(node_ids, vertices)
-        }
+        scores: dict[str, float] = {}
+        for node_id, vertex in zip(node_ids, vertices):
+            parsed_score = _parse_finite_float(
+                _graph_value_to_json(significance_map[vertex])
+            )
+            if parsed_score is not None:
+                scores[node_id] = parsed_score
+        node_attributes["scores"] = scores
 
     edges = [
         {
@@ -565,21 +599,21 @@ def _translate_results_to_ensg(
     }
 
 
-def robust_bias(task_hook: TaskHook):
+def robust_bias_aware(task_hook: TaskHook):
     """
     This implementation of robust-bias-aware follows the implementation of the nf-core/diseasemodulediscovery pipeline. (https://github.com/nf-core/diseasemodulediscovery)
     (this leverages the tagged release of the robust-bias-aware tool, which is loaded via bioconda and tagged 0.0.1 version: https://github.com/bioconda/bioconda-recipes/blob/master/recipes/robust-bias-aware/meta.yaml)
     The robust-bias-aware python tool has its dependencies installed in a dedicated Conda environment inside the Docker container.
     """
     # the following parameters are available for the tool according to https://github.com/bionetslab/robust_bias_aware
-    ## Positional required arguments:
+    ## Required arguments:
     
     # Type: string path to a file
     # Semantics: file with a list of input seed genes (delimiter: newline-separated)
     # Example: /path/to/covid-19-seeds.txt
     # Reasonable default: internally handled path!
     # Acceptable values: valid file paths with valid file format (newline-separated list of gene/protein identifiers)
-    seeds = list(task_hook.parameters.get("seeds", []))
+    seeds = list(task_hook.parameters.get("seeds") or [])
 
     # Type: string path to a file
     # Semantics: path to the output file where the results will be saved
@@ -689,16 +723,17 @@ def robust_bias(task_hook: TaskHook):
     # Note: We probably do not want to expose this parameter to the user.
     # excluded for now as the robust-bias-aware tool does not support multithreading and the graph-tool library is compiled without OpenMP support in the Docker container
 
-    # the dataset selection of the user what the user targets
-    ppi_dataset = _normalize_dataset(task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi", "NeDRex"))
-    pdi_dataset = _normalize_dataset(task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi", "NeDRex"))
-    calculate_properties = task_hook.parameters.get("config", {}).get("calculate_properties", False)
+    # the dataset selection of the user what the user targets (falls back to central DEFAULTS in drugstone/settings)
+    ppi_dataset = _normalize_dataset(task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi"))
+    pdi_dataset = _normalize_dataset(task_hook.parameters.get("pdi_dataset"), DEFAULTS.get("pdi"))
+    config = task_hook.parameters.get("config") or {}
+    calculate_properties = bool(config.get("calculate_properties", False))
 
     conda = shutil.which("conda")
     if conda is None:
         raise RuntimeError("Conda is not available on the task worker PATH, check Docker configuration.")
 
-    task_hook.set_progress(0.1, "Preparing robust-bias-aware inputs")
+    task_hook.set_progress(0.05, "Preparing robust-bias-aware inputs")
 
     with tempfile.TemporaryDirectory(prefix="robust-bias-") as temp_dir:
         work_dir = Path(temp_dir)
@@ -711,7 +746,7 @@ def robust_bias(task_hook: TaskHook):
             requested_id_space,
             reviewed,
             preferred_ensg_by_symbol,
-        ) = _prepare_inputs(task_hook, work_dir, seeds)
+        ) = _prepare_inputs(task_hook, work_dir, seeds, ppi_dataset, pdi_dataset)
 
         task_hook.set_progress(0.4, "Running the robust-bias-aware tool")
         output_file = work_dir / "robust-bias.graphml"
@@ -730,19 +765,25 @@ def robust_bias(task_hook: TaskHook):
             "--gamma", str(gamma)
         ]
 
-        result = subprocess.run(
-            command,
-            cwd=work_dir,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=TOOL_TIMEOUT_SECONDS,
-        )
+        try:
+            result = subprocess.run(
+                command,
+                cwd=work_dir,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=TOOL_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"robust-bias-aware timed out after {TOOL_TIMEOUT_SECONDS // 60} minutes."
+            ) from exc
 
         if result.returncode:
+            error_output = result.stderr.strip() or result.stdout.strip() or "no error output"
             raise RuntimeError(
                 "robust-bias-aware failed "
-                f"(exit {result.returncode}): {result.stderr.strip()}"
+                f"(exit {result.returncode}): {error_output}"
             )
 
         if not output_file.is_file():
@@ -772,8 +813,8 @@ def robust_bias(task_hook: TaskHook):
                 seeds,
             )
 
+        # omit "parameters" here (matching multi_steiner.py) as drugstone/views.py:result_view()already attaches them from Task in the DB
         results.update({
-            "parameters": task_hook.parameters,
             "gene_interaction_dataset": ppi_dataset,
             "drug_interaction_dataset": pdi_dataset,
         })

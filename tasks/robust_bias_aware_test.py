@@ -1,7 +1,14 @@
-from tasks.robust_bias_aware import robust_bias
-from tasks.task_hook import TaskHook
 import argparse
+import os
 from pathlib import Path
+
+import django
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "drugstone.settings")
+django.setup()
+
+from tasks.robust_bias_aware import robust_bias_aware
+from tasks.task_hook import TaskHook
 
 
 def robust_bias_test(algorithm, parameters):
@@ -23,7 +30,7 @@ def robust_bias_test(algorithm, parameters):
         print(results.get('node_attributes'))
 
     # try setting the data directory path dynamically
-    data_directory = Path(__file__).resolve().parents[1] / "data"
+    data_directory = Path(__file__).resolve().parents[1] / "data" / "Networks"
     task_hook = TaskHook(parameters, str(data_directory), set_progress, set_result)
     algorithm(task_hook)
 
@@ -53,8 +60,6 @@ def build_parser():
                         help="Study bias score source or input file.")
     parser.add_argument("--gamma", type=float, default=1.0,
                         help="Study-bias weighting parameter (0 to 1).")
-    parser.add_argument("--num-threads", type=int, default=1,
-                        help="Number of threads used by the analysis.")
     return parser
 
 
@@ -75,4 +80,4 @@ def parse_parameters(args=None):
 
 
 if __name__ == '__main__':
-    robust_bias_test(robust_bias, parse_parameters())
+    robust_bias_test(robust_bias_aware, parse_parameters())
