@@ -51,9 +51,12 @@ ENV LANG=C.UTF-8
 RUN apt update && apt upgrade -y
 RUN apt install -y supervisor nginx libgtk-3-dev
 
-# ROBUST-BIAS-AWARE uses the same environment as the nfcore/diseasemodulediscovery pipeline, which is available via bioconda
+# ROBUST-BIAS-AWARE uses the same environment as the nfcore/diseasemodulediscovery pipeline (and is loaded via bioconda)
 COPY tasks/environments/robust_bias_aware/environment.yml /tmp/robust_bias_aware_environment.yml
 RUN mamba env create -y --file /tmp/robust_bias_aware_environment.yml && mamba clean -afy
+# ROBUST uses the same environment as the nfcore/diseasemodulediscovery pipeline (and is loaded via bioconda)
+COPY tasks/environments/robust/environment.yml /tmp/robust_environment.yml
+RUN mamba env create -y --file /tmp/robust_environment.yml && mamba clean -afy
 
 RUN pip install gunicorn uv
 
