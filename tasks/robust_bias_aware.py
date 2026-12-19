@@ -18,7 +18,7 @@ CONDA_ENV_NAME = "robust_bias_aware"
 TOOL_EXECUTABLE = "robust-bias-aware"
 TOOL_TIMEOUT_SECONDS = 25 * 60
 UPPER_TREE_REQUEST_CAP = 500
-ALLOWED_STUDY_BIAS_SCORES = ("NONE", "BAIT_USAGE", "STUDY_ATTENTION")
+ALLOWED_STUDY_BIAS_SCORES = ("None", "BAIT_USAGE", "STUDY_ATTENTION")
 _ROBUST_PROPERTY_NAMES = ("significance", "nrOfOccurrences", "connected_components_id", "trees",)
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,9 @@ def _validate_parameters(
     if not isinstance(study_bias_scores, str):
         raise ValueError(f"Invalid parameter 'study_bias_scores': expected one of {', '.join(ALLOWED_STUDY_BIAS_SCORES)}, got {study_bias_scores!r}.")
     validated_study_bias = study_bias_scores.strip()
+    # against tool README does not accept "NONE" as a valid value, but accepts "None" -> fallback
+    if validated_study_bias.lower() == "none":
+        validated_study_bias = "None"
     if validated_study_bias not in ALLOWED_STUDY_BIAS_SCORES:
         raise ValueError(f"Invalid parameter 'study_bias_scores': {study_bias_scores!r}. Expected one of {', '.join(ALLOWED_STUDY_BIAS_SCORES)} (custom CSV file paths are not supported).")
     validated_gamma = _validate_unit_float("gamma", gamma, min_inclusive=True)
@@ -481,7 +484,9 @@ def robust_bias_aware(task_hook: TaskHook):
     # Semantics: specify edge weight function used by ROBUST
     # Example: --study_bias_scores BAIT_USAGE
     # Reasonable default: BAIT_USAGE
-    # Acceptable values: NONE or None, BAIT_USAGE, STUDY_ATTENTION (NONE or None leads to running ROBUST with uniform edge costs)
+    # Acceptable values: None, BAIT_USAGE, STUDY_ATTENTION (NONE or None leads to running ROBUST with uniform edge costs)
+    # fixed NONE as an option as this is an illegal argument according to debug suite (and therefore defaults to BAIT_USAGE)
+    # /opt/conda/envs/robust_bias_aware/lib/python3.12/site-packages/robust/main.py:88: UserWarning: Illegal value NONE for parameter \"study_bias_scores\".\n==> Setting parameter \"study_bias_scores\" to \"BAIT_USAGE\"\n warnings.warn(f'Illegal value {study_bias_scores} for parameter \"study_bias_scores\".\\n'\n"
     #   [outdated for Drugst.One backend: custom two-column CSV file paths are intentionally rejected by _validate_parameters()]
     study_bias_scores = task_hook.parameters.get("study_bias_scores", "BAIT_USAGE")
 
