@@ -60,6 +60,8 @@ def build_parser():
                         help="Study bias score source or input file.")
     parser.add_argument("--gamma", type=float, default=1.0,
                         help="Study-bias weighting parameter (0 to 1).")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Optional random seed for PYTHONHASHSEED (default: auto-generated).")
     return parser
 
 

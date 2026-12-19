@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 import logging
 import math
+import random
 import tempfile
 from pathlib import Path
 
@@ -19,6 +20,7 @@ CONDA_ENV_NAME = "robust_bias_aware"
 TOOL_EXECUTABLE = "robust-bias-aware"
 TOOL_TIMEOUT_SECONDS = 25 * 60
 UPPER_TREE_REQUEST_CAP = 500
+MAX_PYTHONHASHSEED = 2**32 - 1
 ALLOWED_STUDY_BIAS_SCORES = ("None", "BAIT_USAGE", "STUDY_ATTENTION")
 _ROBUST_PROPERTY_NAMES = ("significance", "nrOfOccurrences", "connected_components_id", "trees",)
 logger = logging.getLogger(__name__)
@@ -69,7 +71,8 @@ def _validate_parameters(
     tau: object,
     study_bias_scores: object,
     gamma: object,
-) -> tuple[float, float, int, float, str, float]:
+    seed: object = None,
+) -> tuple[float, float, int, float, str, float, int | None]:
     """Validate ROBUST-bias-aware parameters strictly before launching the CLI tool."""
     validated_alpha = _validate_unit_float("alpha", alpha, min_inclusive=True)
     validated_beta = _validate_unit_float("beta", beta, min_inclusive=True)
@@ -85,8 +88,10 @@ def _validate_parameters(
     if validated_study_bias not in ALLOWED_STUDY_BIAS_SCORES:
         raise ValueError(f"Invalid parameter 'study_bias_scores': {study_bias_scores!r}. Expected one of {', '.join(ALLOWED_STUDY_BIAS_SCORES)} (custom CSV file paths are not supported).")
     validated_gamma = _validate_unit_float("gamma", gamma, min_inclusive=True)
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed > MAX_PYTHONHASHSEED):
+        raise ValueError(f"Invalid parameter 'seed': expected an integer in [0, {MAX_PYTHONHASHSEED}], got {seed!r}.")
 
-    return validated_alpha, validated_beta, num_trees, validated_tau, validated_study_bias, validated_gamma
+    return validated_alpha, validated_beta, num_trees, validated_tau, validated_study_bias, validated_gamma, seed
 
 
 # this maps only if necessary in prepare_inputs() for "ensg" and builds forward and backwards mapping
@@ -477,6 +482,17 @@ def robust_bias_aware(task_hook: TaskHook):
             # 3. '.csv' file should be comma-separated
     # as Drugstone offers more PPI datasets (+ NeDRex, IID, IntAct, OmniPath) usage of a text file is preferred
 
+    # seed : int, optional (default: None)
+    # Type: int (optional)
+    # Semantics: The seed for the robust-bias-aware algorithm (passed via PYTHONHASHSEED to the subprocess). If None, a random seed is generated
+    # Example: 42
+    # Reasonable default: None (auto-generated via random.randint(1, 10000))
+    # Acceptable values: integer in [0, 4294967295] (CPython PYTHONHASHSEED range), or None
+    seed = task_hook.parameters.get("seed", None)
+    # If seed is not set, generate a random seed.
+    if seed is None:
+        seed = random.randint(1, 10000)
+
     # --alpha ALPHA
     # Type: float
     # Semantics: initial fraction for ROBUST
@@ -539,7 +555,8 @@ def robust_bias_aware(task_hook: TaskHook):
     gamma = task_hook.parameters.get("gamma", 1.0)
 
     # these parameters are specified and validated by the frontend, but additional backend validation at task endpoint with the above valid ranges
-    alpha, beta, num_trees, tau, study_bias_scores, gamma = _validate_parameters(alpha, beta, num_trees, tau, study_bias_scores, gamma)
+    alpha, beta, num_trees, tau, study_bias_scores, gamma, seed = _validate_parameters(alpha, beta, num_trees, tau, study_bias_scores, gamma, seed)
+    task_hook.parameters["seed"] = seed
     # Type: int.
     # Semantics: Number of threads used for running the analysis (if using gt with OpenMP support)
     # Example: 1.
@@ -563,8 +580,6 @@ def robust_bias_aware(task_hook: TaskHook):
 
         task_hook.set_progress(0.4, "Running the robust-bias-aware tool")
         output_file = work_dir / "robust-bias.graphml"
-        # TODO ME: code review: enable forced random seeding for reproducibility (by passing PYTHONHASHSEED to the subprocess)
-        # TODO ME: expose this parameter to the user in frontend (similar to clustering implementation) 
         run_conda_tool(
             CONDA_ENV_NAME,
             TOOL_EXECUTABLE,
@@ -584,6 +599,7 @@ def robust_bias_aware(task_hook: TaskHook):
             timeout_seconds=TOOL_TIMEOUT_SECONDS,
             expected_output=output_file,
             conda_executable=conda,
+            env={"PYTHONHASHSEED": str(seed)}, # enforces deterministic randomization in the robust-bias-aware tool
         )
 
         task_hook.set_progress(0.9, "Parsing robust-bias-aware results")
@@ -596,8 +612,9 @@ def robust_bias_aware(task_hook: TaskHook):
 
         if prepared.requested_id_space == "ensg":
             results = _translate_results_to_ensg(results, prepared.reviewed, prepared.preferred_ensg_by_symbol, seeds)
-        # omit "parameters" here (matching multi_steiner.py) as drugstone/views.py:result_view() already attaches them from Task in the DB
+        # attach task_hook.parameters (mirroring clustering tasks) so runtime-generated values like seed are returned by drugstone/views.py:result_view()
         results.update({
+            "parameters": task_hook.parameters,
             "gene_interaction_dataset": ppi_dataset,
             "drug_interaction_dataset": pdi_dataset,
         })
