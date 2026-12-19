@@ -177,6 +177,8 @@ def _prepare_inputs(
         graph_custom_nodes = as_clean_strings(custom_nodes) if custom_nodes else None
 
     # --- 3. Load precomputed .gt PPI graph and apply optional custom edges / custom node filtering
+    # TODO ME: code review: check ENSG mapping before running robust and filter the symbol network
+    # this avoids having unconnected componenets after ROBUST execution because ENSG mapping failed afterwards
     g = load_ppi_graph(
         task_hook.data_directory,
         graph_id_space,
@@ -525,6 +527,8 @@ def robust_bias_aware(task_hook: TaskHook):
 
         task_hook.set_progress(0.4, "Running the robust-bias-aware tool")
         output_file = work_dir / "robust-bias.graphml"
+        # TODO ME: code review: enable forced random seeding for reproducibility (by passing PYTHONHASHSEED to the subprocess)
+        # TODO ME: expose this parameter to the user in frontend (similar to clustering implementation) 
         run_conda_tool(
             CONDA_ENV_NAME,
             TOOL_EXECUTABLE,

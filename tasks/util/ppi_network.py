@@ -116,6 +116,8 @@ def load_ppi_graph(
             g = remove_ppi_edges(g)
         g = add_edges(g, list(input_edges))
     if custom_nodes:
+        # TODO ME: code review: if custom nodes is empty (after ENSG translation), this filtering might be silently skipped
+        # so check and throw an error in this case to avoid running on full PPI network by accident
         g, _, _ = filter_proteins(g, list(custom_nodes), [], seed_set)
 
     return g
@@ -207,6 +209,11 @@ def write_ppi_inputs(
     seeds_file = work_dir / seeds_filename
     seeds_file.write_text("".join(f"{seed}\n" for seed in sorted(valid_seeds)), encoding="utf-8")
     network_file = work_dir / network_filename
-    network_file.write_text("".join(f"{u}{delimiter}{v}\n" for u, v in edges), encoding="utf-8")
+    # important: ROBUST unconditionally skips first line (expects header) -> added edge list header to avoid losing first edge
+    network_file.write_text(
+        f"source{delimiter}target\n"
+        + "".join(f"{u}{delimiter}{v}\n" for u, v in edges),
+        encoding="utf-8",
+    )
 
     return seeds_file, network_file

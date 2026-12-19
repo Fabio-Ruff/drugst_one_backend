@@ -49,7 +49,7 @@ def filter_domino(g, module, filter_column):
     with open(module, "r") as file:
         for line in file:
             submodule_id += 1
-            # TODO: str.strip("entrez.") strips any character in {'e','n','t','r','z','.'} from both ends
+            # TODO ME: str.strip("entrez.") strips any character in {'e','n','t','r','z','.'} from both ends
             # rather than only the literal prefix; replace with id.removeprefix("entrez.") before integrating DOMINO.
             module_nodes = [
                 id.strip("entrez.") for id in line.strip("[]\n").split(", ")
