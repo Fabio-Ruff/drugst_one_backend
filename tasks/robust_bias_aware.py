@@ -464,7 +464,7 @@ def robust_bias_aware(task_hook: TaskHook):
         #- .graphml: A .graphml file is written that contains the following vertex properties: isSeed, significance, nrOfOccurrences, connected_components_id, trees
         #- .csv: A .csv file which contains a vertex table with #occurrences, %occurrences, terminal (isSeed)
         #- everything else: An edge list
-    # output file is created in a temporary directory and passed to the tool, then parsed and returned to the frontend via task_hook.set_results()
+    # output file is created in a temporary directory, thhen parsed and returned to the frontend via task_hook.set_results()
 
     # these options should also be available to user frontend
     ## Optional arguments:
