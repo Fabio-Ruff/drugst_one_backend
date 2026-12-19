@@ -115,10 +115,11 @@ def load_ppi_graph(
         if exclude_drugstone_ppi_edges:
             g = remove_ppi_edges(g)
         g = add_edges(g, list(input_edges))
-    if custom_nodes:
-        # TODO ME: code review: if custom nodes is empty (after ENSG translation), this filtering might be silently skipped
-        # so check and throw an error in this case to avoid running on full PPI network by accident
-        g, _, _ = filter_proteins(g, list(custom_nodes), [], seed_set)
+    if custom_nodes is not None:
+        custom_node_ids = list(custom_nodes)
+        if not custom_node_ids:
+            raise ValueError("Filtering skipped as custom node filtering requires at least one node.")
+        g, _, _ = filter_proteins(g, custom_node_ids, [], seed_set)
 
     return g
 

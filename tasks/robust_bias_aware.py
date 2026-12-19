@@ -10,6 +10,7 @@ from drugstone.util.property_calulations import calculate_properties_id_based
 from drugstone.util.query_db import query_proteins_by_identifier
 from tasks.task_hook import TaskHook
 from tasks.util.conda_runner import resolve_conda_executable, run_conda_tool
+from tasks.util.custom_network import filter_proteins
 from tasks.util.module_parser import parse_module
 from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_ppi_graph, match_seeds_in_network, normalize_dataset, normalize_id_space, write_ppi_inputs,)
 
@@ -118,6 +119,40 @@ def _map_ensg_to_symbols(
     return symbols_by_ensg, preferred_ensg_by_symbol
 
 
+def _filter_to_ensg_mapped_symbols(g: gt.Graph, reviewed: bool) -> gt.Graph:
+    """Keep only symbol-space protein vertices that have an ENSG mapping."""
+    graph_symbols_by_folded_id: dict[str, set[str]] = {}
+    for vertex in g.vertices():
+        if g.vertex_properties["type"][vertex] != "protein":
+            continue
+        symbol = str(g.vertex_properties["internal_id"][vertex]).strip()
+        if symbol:
+            graph_symbols_by_folded_id.setdefault(symbol.casefold(), set()).add(symbol)
+
+    graph_symbols = {
+        symbol
+        for symbols in graph_symbols_by_folded_id.values()
+        for symbol in symbols
+    }
+    if not graph_symbols:
+        return g
+
+    records, _ = query_proteins_by_identifier(graph_symbols, "symbol", reviewed)
+    mapped_symbol_ids: set[str] = set()
+    for record in records:
+        if not as_clean_strings(record.get("ensg")):
+            continue
+        for symbol in as_clean_strings(record.get("symbol")):
+            mapped_symbol_ids.update(graph_symbols_by_folded_id.get(symbol.casefold(), set()))
+
+    if len(mapped_symbol_ids) < len(graph_symbols):
+        unmapped_count = len(graph_symbols) - len(mapped_symbol_ids)
+        logger.info("Filtering %d symbol nodes without an ENSG mapping.", unmapped_count) # debug
+        g, _, _ = filter_proteins(g, mapped_symbol_ids, [], set())
+
+    return g
+
+
 def _prepare_inputs(
     task_hook: TaskHook,
     work_dir: Path,
@@ -176,9 +211,7 @@ def _prepare_inputs(
                        for edge in input_edges if edge.get("from") and edge.get("to")]
         graph_custom_nodes = as_clean_strings(custom_nodes) if custom_nodes else None
 
-    # --- 3. Load precomputed .gt PPI graph and apply optional custom edges / custom node filtering
-    # TODO ME: code review: check ENSG mapping before running robust and filter the symbol network
-    # this avoids having unconnected componenets after ROBUST execution because ENSG mapping failed afterwards
+    # --- 3. Load the graph and apply custom filters before excluding symbols without ENSG mappings.
     g = load_ppi_graph(
         task_hook.data_directory,
         graph_id_space,
@@ -191,6 +224,9 @@ def _prepare_inputs(
         input_edges=graph_edges,
         custom_nodes=graph_custom_nodes,
     )
+    # this filters out any symbol-space protein nodes that do not have an ENSG mapping (if requested_id_space == "ensg") so that the tool input files only contain valid seeds and network nodes
+    if requested_id_space == "ensg":
+        g = _filter_to_ensg_mapped_symbols(g, reviewed)
 
     # --- 4. Serialize PPI edges and match valid seeds against the active network
     task_hook.set_progress(0.2, "Serializing network for robust-bias-aware")
