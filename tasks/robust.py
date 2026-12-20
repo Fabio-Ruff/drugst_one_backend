@@ -1,6 +1,5 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import logging
-import math
 import random
 import tempfile
 from pathlib import Path
@@ -8,10 +7,8 @@ from pathlib import Path
 import graph_tool as gt
 from drugstone.settings import DEFAULTS
 from drugstone.util.property_calulations import calculate_properties_id_based
-from drugstone.util.query_db import query_proteins_by_identifier
 from tasks.task_hook import TaskHook
 from tasks.util.conda_runner import resolve_conda_executable, run_conda_tool
-from tasks.util.custom_network import filter_proteins
 from tasks.util.module_parser import parse_module
 from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_ppi_graph, match_seeds_in_network, normalize_dataset,
                                     normalize_id_space, write_ppi_inputs, validate_unit_float, graph_value_to_json, parse_finite_float,)
@@ -33,8 +30,25 @@ class PreparedInputs:
     graph: gt.Graph
     reviewed: bool
 
-def _validate_parameters(alpha, beta, num_trees, tau, seed):
-    pass
+def _validate_parameters(
+    alpha: object,
+    beta: object,
+    num_trees: object,
+    tau: object,
+    seed: object = None,
+) -> tuple[float, float, int, float, int | None]:
+    """Validate ROBUST parameters strictly before launching the CLI tool."""
+    # Parameter domains per Bernett et al. (2022) Bioinformatics 38(6):1600-1606 & bionetslab/robust:
+    # alpha in [0, 1], beta in [0, 1], num_trees in [1, UPPER_TREE_REQUEST_CAP], tau in (0, 1], seed in [0, 2**32 - 1]
+    validated_alpha = validate_unit_float("alpha", alpha, min_inclusive=True)
+    validated_beta = validate_unit_float("beta", beta, min_inclusive=True)
+    if isinstance(num_trees, bool) or not isinstance(num_trees, int) or num_trees <= 0 or num_trees > UPPER_TREE_REQUEST_CAP:
+        raise ValueError(f"Invalid parameter 'num_trees': expected an integer in [1, {UPPER_TREE_REQUEST_CAP}], got {num_trees!r}.")
+    validated_tau = validate_unit_float("tau", tau, min_inclusive=False)
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed > MAX_PYTHONHASHSEED):
+        raise ValueError(f"Invalid parameter 'seed': expected an integer in [0, {MAX_PYTHONHASHSEED}], got {seed!r}.")
+
+    return validated_alpha, validated_beta, num_trees, validated_tau, seed
 
 def _prepare_inputs(
     task_hook: TaskHook,
@@ -78,7 +92,7 @@ def _prepare_inputs(
     )
 
     # --- 4. Serialize PPI edges and match valid seeds against the active network
-    task_hook.set_progress(0.2, "Serializing network for robust-bias-aware")
+    task_hook.set_progress(0.2, "Serializing network for robust-pcst")
     # explicitly check for protein-protein edges and skip any other edge types (e.g., drug-target edges) via extract_ppi_edges()
     edges, network_node_ids = extract_ppi_edges(g)
     # this could be skipped as seeds are never translated across namespaces but is left as an explicit sanity check
@@ -153,7 +167,7 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
         "properties": robust_properties,
     }
 
-def robust_bias_aware(task_hook: TaskHook):
+def robust(task_hook: TaskHook):
     """
     This implementation of robust follows the implementation of the nf-core/diseasemodulediscovery pipeline. (https://github.com/nf-core/diseasemodulediscovery)
     (this leverages the tagged release of the robust tool, which is loaded via bioconda and tagged 1.0.0 version: https://github.com/bioconda/bioconda-recipes/blob/master/recipes/robust-pcst/meta.yaml)
@@ -256,7 +270,7 @@ def robust_bias_aware(task_hook: TaskHook):
     calculate_properties = bool(config.get("calculate_properties", False))
 
     conda = resolve_conda_executable()
-    task_hook.set_progress(0.05, "Preparing robust tool-pcst inputs")
+    task_hook.set_progress(0.05, "Preparing robust-pcst inputs")
 
     with tempfile.TemporaryDirectory(prefix="robust-") as temp_dir:
         work_dir = Path(temp_dir)
@@ -286,7 +300,7 @@ def robust_bias_aware(task_hook: TaskHook):
 
         task_hook.set_progress(0.9, "Parsing robust-pcst results")
         results = _parse_output(output_file, prepared.seeds_file)
-        # before retranslation of Ensembl IDs, this calculates properties and merges ROBUST outputs for frontend availability (pruning, table, etc...)
+        # calculate network properties and merge ROBUST outputs for frontend availability (pruning, table, etc...); no ENSG retranslation needed since robust-pcst works directly in requested_id_space
         properties = calculate_properties_id_based(results["network"]["nodes"], prepared.graph, results["network"]["edges"], calculate_properties)
         for node_id, robust_node_props in results.get("properties", {}).items():
             properties.setdefault(node_id, {}).update(robust_node_props)

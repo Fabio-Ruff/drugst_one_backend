@@ -104,6 +104,9 @@ def run_task(token, algorithm, parameters):
         elif algorithm == 'robust-bias-aware':
             from tasks.robust_bias_aware import robust_bias_aware
             robust_bias_aware(task_hook)
+        elif algorithm == 'robust':
+            from tasks.robust import robust
+            robust(task_hook)
 
     except Exception as ex:
         r.set(f'{token}_status', f'{ex}')
