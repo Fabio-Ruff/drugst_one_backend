@@ -13,7 +13,8 @@ from tasks.task_hook import TaskHook
 from tasks.util.conda_runner import resolve_conda_executable, run_conda_tool
 from tasks.util.custom_network import filter_proteins
 from tasks.util.module_parser import parse_module
-from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_ppi_graph, match_seeds_in_network, normalize_dataset, normalize_id_space, write_ppi_inputs,)
+from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_ppi_graph, match_seeds_in_network, normalize_dataset,
+                                    normalize_id_space, write_ppi_inputs, validate_unit_float, graph_value_to_json, parse_finite_float,)
 
 
 CONDA_ENV_NAME = "robust_bias_aware"
@@ -46,24 +47,6 @@ class PreparedInputs:
     preferred_ensg_by_symbol: dict[str, set[str]] = field(default_factory=dict)
 
 
-def _validate_unit_float(
-    name: str,
-    value: object,
-    *,
-    min_inclusive: bool = True,
-) -> float:
-    """Validate that a parameter is a finite float in [0, 1] or (0, 1]."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"Invalid parameter '{name}': expected a number, got {value!r}.")
-    numeric = float(value)
-    lower_ok = numeric >= 0.0 if min_inclusive else numeric > 0.0
-    if not math.isfinite(numeric) or not lower_ok or numeric > 1.0:
-        interval = "[0, 1]" if min_inclusive else "(0, 1]"
-        raise ValueError(f"Invalid parameter '{name}': expected a finite number in {interval}, got {value!r}.")
-    
-    return numeric
-
-
 def _validate_parameters(
     alpha: object,
     beta: object,
@@ -74,11 +57,11 @@ def _validate_parameters(
     seed: object = None,
 ) -> tuple[float, float, int, float, str, float, int | None]:
     """Validate ROBUST-bias-aware parameters strictly before launching the CLI tool."""
-    validated_alpha = _validate_unit_float("alpha", alpha, min_inclusive=True)
-    validated_beta = _validate_unit_float("beta", beta, min_inclusive=True)
+    validated_alpha = validate_unit_float("alpha", alpha, min_inclusive=True)
+    validated_beta = validate_unit_float("beta", beta, min_inclusive=True)
     if isinstance(num_trees, bool) or not isinstance(num_trees, int) or num_trees <= 0 or num_trees > UPPER_TREE_REQUEST_CAP:
         raise ValueError(f"Invalid parameter 'num_trees': expected an integer in [1, {UPPER_TREE_REQUEST_CAP}], got {num_trees!r}.")
-    validated_tau = _validate_unit_float("tau", tau, min_inclusive=False)
+    validated_tau = validate_unit_float("tau", tau, min_inclusive=False)
     if not isinstance(study_bias_scores, str):
         raise ValueError(f"Invalid parameter 'study_bias_scores': expected one of {', '.join(ALLOWED_STUDY_BIAS_SCORES)}, got {study_bias_scores!r}.")
     validated_study_bias = study_bias_scores.strip()
@@ -87,7 +70,7 @@ def _validate_parameters(
         validated_study_bias = "None"
     if validated_study_bias not in ALLOWED_STUDY_BIAS_SCORES:
         raise ValueError(f"Invalid parameter 'study_bias_scores': {study_bias_scores!r}. Expected one of {', '.join(ALLOWED_STUDY_BIAS_SCORES)} (custom CSV file paths are not supported).")
-    validated_gamma = _validate_unit_float("gamma", gamma, min_inclusive=True)
+    validated_gamma = validate_unit_float("gamma", gamma, min_inclusive=True)
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed > MAX_PYTHONHASHSEED):
         raise ValueError(f"Invalid parameter 'seed': expected an integer in [0, {MAX_PYTHONHASHSEED}], got {seed!r}.")
 
@@ -254,34 +237,6 @@ def _prepare_inputs(
     )
 
 
-def _graph_value_to_json(value: object) -> object:
-    """Convert graph-tool property values into JSON-compatible Python values."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        if isinstance(value, float) and not math.isfinite(value):
-            return None
-        return value
-    if isinstance(value, bytes):
-        return value.decode("utf-8")
-    if isinstance(value, (list, tuple)):
-        return [_graph_value_to_json(item) for item in value]
-    if hasattr(value, "tolist"):
-        return _graph_value_to_json(value.tolist())
-    if hasattr(value, "item"):
-        return _graph_value_to_json(value.item())
-    raise TypeError(f"Unsupported GraphML property value: {type(value).__name__}")
-
-
-def _parse_finite_float(value: object) -> float | None:
-    """Parse a scalar property value as a finite float, returning None for missing/NaN/NA values."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return None
-    
-    return numeric if math.isfinite(numeric) else None
-
 
 def _parse_output(output_file: Path, seeds_file: Path) -> dict:
     """Uses the module parser utility, then converts its GraphML result to DrugstOne's schema."""
@@ -316,7 +271,7 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
         if property_name in vertex_properties:
             property_map = vertex_properties[property_name]
             for node_id, vertex in zip(node_ids, vertices):
-                value = _graph_value_to_json(property_map[vertex])
+                value = graph_value_to_json(property_map[vertex])
                 if value is None:
                     continue
                 if property_name == "trees" and isinstance(value, list):
@@ -328,7 +283,7 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
         significance_map = vertex_properties["significance"]
         scores: dict[str, float] = {}
         for node_id, vertex in zip(node_ids, vertices):
-            parsed_score = _parse_finite_float(_graph_value_to_json(significance_map[vertex]))
+            parsed_score = parse_finite_float(graph_value_to_json(significance_map[vertex]))
             if parsed_score is not None:
                 scores[node_id] = parsed_score
         node_attributes["scores"] = scores

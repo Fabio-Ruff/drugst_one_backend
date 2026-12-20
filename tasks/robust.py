@@ -13,7 +13,8 @@ from tasks.task_hook import TaskHook
 from tasks.util.conda_runner import resolve_conda_executable, run_conda_tool
 from tasks.util.custom_network import filter_proteins
 from tasks.util.module_parser import parse_module
-from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_ppi_graph, match_seeds_in_network, normalize_dataset, normalize_id_space, write_ppi_inputs,)
+from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_ppi_graph, match_seeds_in_network, normalize_dataset,
+                                    normalize_id_space, write_ppi_inputs, validate_unit_float, graph_value_to_json, parse_finite_float,)
 
 CONDA_ENV_NAME = "robust"
 TOOL_EXECUTABLE = "robust-pcst"
@@ -35,11 +36,122 @@ class PreparedInputs:
 def _validate_parameters(alpha, beta, num_trees, tau, seed):
     pass
 
-def _prepare_inputs(task_hook, work_dir, seeds, ppi_dataset, pdi_dataset):
-    pass
+def _prepare_inputs(
+    task_hook: TaskHook,
+    work_dir: Path,
+    seeds: list[object],
+    ppi_dataset: dict[str, object],
+    pdi_dataset: dict[str, object],
+) -> PreparedInputs:
+    """Create the seed and network files expected by robust-pcst."""
+    task_hook.set_progress(0.1, "Loading active network")
+    config = task_hook.parameters.get("config") or {}
 
-def _parse_output(output_file, seeds_file):
-    pass
+    # --- 1. Select the the network and seeds with their identifier space ---
+    requested_id_space = normalize_id_space(config.get("identifier") or "symbol")
+    reviewed = bool(config.get("reviewed", False))
+    custom_edges = bool(task_hook.parameters.get("custom_edges", False))
+    no_default_edges = bool(task_hook.parameters.get("exclude_drugstone_ppi_edges", False))
+    custom_nodes = task_hook.parameters.get("network_nodes") or False
+    
+    input_network = task_hook.parameters.get("input_network") or {}
+    input_edges = (input_network.get("edges") or []) if custom_edges else []
+
+    # --- 2. Extract the seeds, edges and custom nodes from the parameters ---
+    cleaned_seeds = set(as_clean_strings(seeds))
+    graph_edges = [{"from": str(edge["from"]).strip(), "to": str(edge["to"]).strip()}
+                    for edge in input_edges if edge.get("from") and edge.get("to")]
+    graph_custom_nodes = as_clean_strings(custom_nodes) if custom_nodes else None
+
+    # --- 3. Load the specified ppi graph
+    g = load_ppi_graph(
+        task_hook.data_directory,
+        requested_id_space,
+        ppi_dataset,
+        pdi_dataset,
+        reviewed,
+        seed_ids=cleaned_seeds,
+        custom_edges=custom_edges,
+        exclude_drugstone_ppi_edges=no_default_edges,
+        input_edges=graph_edges,
+        custom_nodes=graph_custom_nodes,
+    )
+
+    # --- 4. Serialize PPI edges and match valid seeds against the active network
+    task_hook.set_progress(0.2, "Serializing network for robust-bias-aware")
+    # explicitly check for protein-protein edges and skip any other edge types (e.g., drug-target edges) via extract_ppi_edges()
+    edges, network_node_ids = extract_ppi_edges(g)
+    # this could be skipped as seeds are never translated across namespaces but is left as an explicit sanity check
+    valid_seeds, _ = match_seeds_in_network(seeds, network_node_ids)
+
+    # --- 5. Write temporary tool input files (implementation followed keypathwayminer_task.py, with PPI edge network filtering)
+    task_hook.set_progress(0.3, "Writing tool input files")
+    seeds_file, network_file = write_ppi_inputs(work_dir, edges, valid_seeds, tool_name=TOOL_EXECUTABLE)
+
+    return PreparedInputs(
+        seeds_file=seeds_file,
+        network_file=network_file,
+        graph=g,
+        reviewed=reviewed,
+    )
+
+def _parse_output(output_file: Path, seeds_file: Path) -> dict:
+    """Uses the module parser utility, then converts its GraphML result to DrugstOne's schema."""
+    if not output_file.is_file():
+        raise FileNotFoundError(f"ROBUST output file not found: {output_file}")
+    if not seeds_file.is_file():
+        raise FileNotFoundError(f"ROBUST seed file not found: {seeds_file}")
+
+    graph = parse_module(file_in=output_file, tool="robust", module=output_file, seeds_path=seeds_file)
+    vertex_properties = graph.vertex_properties
+    missing_properties = {"name", "is_seed"}.difference(vertex_properties)
+    if missing_properties:
+        raise ValueError(f"Parsed ROBUST GraphML is missing required vertex properties: {sorted(missing_properties)}")
+
+    names = vertex_properties["name"]
+    is_seed_property = vertex_properties["is_seed"]
+    vertices = list(graph.vertices())
+    node_ids = [str(names[vertex]) for vertex in vertices]
+    if any(not node_id for node_id in node_ids):
+        raise ValueError("Parsed ROBUST GraphML contains a node without an identifier.")
+    if len(node_ids) != len(set(node_ids)):
+        raise ValueError("Parsed ROBUST GraphML contains duplicate node identifiers.")
+
+    is_seed = {node_id: bool(is_seed_property[vertex]) for node_id, vertex in zip(node_ids, vertices)}
+    node_attributes: dict[str, object] = {
+        "node_types": {node_id: "protein" for node_id in node_ids},
+        "is_seed": is_seed,
+    }
+    # Store ROBUST vertex properties under result["properties"] so result_view() merges them onto each node's properties dict for frontend availability
+    robust_properties: dict[str, dict[str, object]] = {node_id: {} for node_id in node_ids}
+    for property_name in _ROBUST_PROPERTY_NAMES:
+        if property_name in vertex_properties:
+            property_map = vertex_properties[property_name]
+            for node_id, vertex in zip(node_ids, vertices):
+                value = graph_value_to_json(property_map[vertex])
+                if value is None:
+                    continue
+                if property_name == "trees" and isinstance(value, list):
+                    value = ", ".join(str(item) for item in value)
+                robust_properties[node_id][property_name] = value
+
+    # Expose ROBUST significance as standard Drugst.One scores so result_view() attaches it to node["score"] for ranking and display in the protein table
+    if "significance" in vertex_properties:
+        significance_map = vertex_properties["significance"]
+        scores: dict[str, float] = {}
+        for node_id, vertex in zip(node_ids, vertices):
+            parsed_score = parse_finite_float(graph_value_to_json(significance_map[vertex]))
+            if parsed_score is not None:
+                scores[node_id] = parsed_score
+        node_attributes["scores"] = scores
+
+    edges = [{"from": str(names[edge.source()]), "to": str(names[edge.target()])} for edge in graph.edges()]
+    return {
+        "network": {"nodes": node_ids, "edges": edges},
+        "target_nodes": [node_id for node_id in node_ids if not is_seed[node_id]],
+        "node_attributes": node_attributes,
+        "properties": robust_properties,
+    }
 
 def robust_bias_aware(task_hook: TaskHook):
     """
