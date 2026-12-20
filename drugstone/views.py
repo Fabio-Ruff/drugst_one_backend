@@ -977,7 +977,7 @@ def result_view(request) -> Response:
     task = Task.objects.get(token=token_str)
     result = task_result(task)
     if result.get("algorithm") == "pathway_enrichment" or result.get("algorithm") == "louvain_clustering" or result.get(
-            "algorithm") == "leiden_clustering" or result.get("algorithm") == "first_neighbor":
+        "algorithm") == "leiden_clustering" or result.get("algorithm") == "first_neighbor" or result.get("algorithm") == "compare":
         return Response(result)
     node_attributes = result.get("node_attributes")
     if not node_attributes:
