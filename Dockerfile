@@ -58,14 +58,14 @@ RUN mamba env create -y --file /tmp/robust_bias_aware_environment.yml && mamba c
 COPY tasks/environments/robust/environment.yml /tmp/robust_environment.yml
 RUN mamba env create -y --file /tmp/robust_environment.yml && mamba clean -afy
 
-RUN pip install gunicorn uv
+RUN pip install gunicorn poetry poetry-plugin-export
 
 WORKDIR /usr/src/drugstone/
-COPY pyproject.toml uv.lock ./
-RUN uv export --format requirements.txt -q --no-hashes --output-file requirements.txt
+COPY pyproject.toml poetry.lock ./
+RUN poetry export -f requirements.txt --output requirements.txt --without-hashes
 RUN pip install --no-cache-dir -r requirements.txt
 RUN rm pyproject.toml
-RUN rm uv.lock
+RUN rm poetry.lock
 
 COPY ./supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 RUN pip install git+https://github.com/repotrial/python_nedrex.git@v2d_update
