@@ -13,16 +13,15 @@ from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_pp
                                     normalize_id_space, write_ppi_inputs, graph_value_to_json, parse_finite_float,)
 
 # Matches tasks/environments/diamond/environment.yml copied from nf-core/diseasemodulediscovery
-CONDA_ENV_NAME = "modulediscovery_python_dependencies"
-TOOL_EXECUTABLE = "python"
-DIAMOND_SCRIPT = Path(__file__).resolve().parent / "util" / "DIAMOnD.py"
+CONDA_ENV_NAME = "diamond"
+TOOL_EXECUTABLE = "diamond-module"
 TOOL_TIMEOUT_SECONDS = 25 * 60
 UPPER_ADDED_NODES_CAP = 1000
 UPPER_ALPHA_CAP = 100
 logger = logging.getLogger(__name__)
 
 
-# structured data class to hold the prepared inputs for the vendored DIAMOnD.py script
+# structured data class to hold the prepared inputs for the diamond-module CLI tool
 @dataclass(frozen=True)
 class PreparedInputs:
     seeds_file: Path
@@ -35,7 +34,7 @@ def _validate_parameters(
     n: object,
     alpha: object,
 ) -> tuple[int, int]:
-    """Validate DIAMOnD parameters strictly before launching the CLI script."""
+    """Validate DIAMOnD parameters strictly before launching the CLI tool."""
     # Parameter domains per Ghiassian et al. (2015) PLOS Comput Biol 11(4):e1004120 & nf-core/diseasemodulediscovery:
     # n (added nodes) in [1, UPPER_ADDED_NODES_CAP], alpha (integer seed weight) in [1, UPPER_ALPHA_CAP]
     if isinstance(n, bool) or not isinstance(n, int) or n <= 0 or n > UPPER_ADDED_NODES_CAP:
@@ -76,7 +75,7 @@ def _prepare_inputs(
     pdi_dataset: dict[str, object],
     n: int,
 ) -> PreparedInputs:
-    """Create the headerless CSV network and seed files expected by DIAMOnD.py."""
+    """Create the headerless CSV network and seed files expected by diamond-module."""
     task_hook.set_progress(0.1, "Loading active network")
     config = task_hook.parameters.get("config") or {}
 
@@ -114,7 +113,7 @@ def _prepare_inputs(
     task_hook.set_progress(0.2, "Serializing network for DIAMOnD")
     edges, network_node_ids = extract_ppi_edges(g)
     valid_seeds, _ = match_seeds_in_network(seeds, network_node_ids)
-    # DIAMOnD.py crashes with KeyError('nix') if its frontier empties before adding n nodes (e.g. seeds in tiny disconnected components)
+    # diamond-module crashes with KeyError('nix') if its frontier empties before adding n nodes (e.g. seeds in tiny disconnected components)
     reachable_candidates = _count_reachable_candidates(edges, valid_seeds)
     if reachable_candidates < n:
         raise ValueError(f"Requested n={n} added nodes exceeds the {reachable_candidates} reachable non-seed proteins connected to the seeds.")
@@ -216,10 +215,10 @@ def _parse_output(
 def diamond(task_hook: TaskHook):
     """
     This implementation of DIAMOnD follows the nf-core/diseasemodulediscovery pipeline (https://github.com/nf-core/diseasemodulediscovery).
-    It executes the vendored DIAMOnD.py script (from https://github.com/dinaghiassian/DIAMOnD, commit 2437974, MIT license)
-    inside the dedicated Conda environment defined in tasks/environments/diamond/environment.yml.
+    It leverages the bioconda diamond-module 1.0.0 release (https://github.com/bioconda/bioconda-recipes/blob/master/recipes/diamond-module/meta.yaml)
+    installed in its dedicated Conda environment defined in tasks/environments/diamond/environment.yml.
     """
-    # the following positional arguments are expected by DIAMOnD.py (order matters):
+    # the following positional arguments are expected by diamond-module (order matters):
     # [1] network_file : delimiter-separated edgelist without a non-comment header (first 2 columns = interaction)
     # [2] seed_file    : newline-separated seed identifiers (first column used)
     # [3] n            : desired number of added DIAMOnD genes (positive int, default: 200)
@@ -234,7 +233,7 @@ def diamond(task_hook: TaskHook):
     # Type: int
     # Semantics: number of iterations / new proteins iteratively added to the disease module
     # Example: 200
-    # Reasonable default: 200 (matches DIAMOnD.py & nf-core/diseasemodulediscovery diamond_n)
+    # Reasonable default: 200 (matches diamond-module & nf-core/diseasemodulediscovery diamond_n)
     # Acceptable values: integer in [1, UPPER_ADDED_NODES_CAP] (capped at 1000 in Drugst.One)
     n = task_hook.parameters.get("n", 200)
 
@@ -242,15 +241,12 @@ def diamond(task_hook: TaskHook):
     # Type: int
     # Semantics: integer weight assigned to seed nodes when computing connectivity significance (alpha=1 gives uniform weight)
     # Example: 1
-    # Reasonable default: 1 (matches DIAMOnD.py & nf-core/diseasemodulediscovery diamond_alpha)
+    # Reasonable default: 1 (matches diamond-module & nf-core/diseasemodulediscovery diamond_alpha)
     # Acceptable values: integer in [1, UPPER_ALPHA_CAP]
     alpha = task_hook.parameters.get("alpha", 1)
 
     # these parameters are specified and validated by the frontend, but additional backend validation runs here before launching
     n, alpha = _validate_parameters(n, alpha)
-
-    if not DIAMOND_SCRIPT.is_file():
-        raise FileNotFoundError(f"Vendored DIAMOnD script not found: {DIAMOND_SCRIPT}")
 
     # the dataset selection of the user (falls back to central DEFAULTS in drugstone/settings)
     ppi_dataset = normalize_dataset(task_hook.parameters.get("ppi_dataset"), DEFAULTS.get("ppi"))
@@ -271,7 +267,6 @@ def diamond(task_hook: TaskHook):
             CONDA_ENV_NAME,
             TOOL_EXECUTABLE,
             [
-                str(DIAMOND_SCRIPT),
                 str(prepared.network_file), # [1] input network CSV
                 str(prepared.seeds_file), # [2] input seed file
                 str(n), # [3] number of added nodes
