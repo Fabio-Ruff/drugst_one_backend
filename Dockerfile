@@ -57,6 +57,9 @@ RUN mamba env create -y --file /tmp/robust_bias_aware_environment.yml && mamba c
 # ROBUST uses the same environment as the nfcore/diseasemodulediscovery pipeline (and is loaded via bioconda)
 COPY tasks/environments/robust/environment.yml /tmp/robust_environment.yml
 RUN mamba env create -y --file /tmp/robust_environment.yml && mamba clean -afy
+# DIAMOND uses the same environment as the nfcore/diseasemodulediscovery pipeline (only dependencies of diamond, tool in task/util)
+COPY tasks/environments/diamond/environment.yml /tmp/diamond_environment.yml
+RUN mamba env create -y --file /tmp/diamond_environment.yml && mamba clean -afy
 
 RUN pip install gunicorn uv
 

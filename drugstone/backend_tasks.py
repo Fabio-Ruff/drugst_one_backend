@@ -107,6 +107,9 @@ def run_task(token, algorithm, parameters):
         elif algorithm == 'robust':
             from tasks.robust import robust
             robust(task_hook)
+        elif algorithm == 'diamond':
+            from tasks.diamond import diamond
+            diamond(task_hook)
 
     except Exception as ex:
         r.set(f'{token}_status', f'{ex}')
