@@ -1225,6 +1225,8 @@ def result_view(request) -> Response:
                 )
             )
             if fmt == "csv":
+                has_diamond_rank = any("diamond_rank" in (p.get("properties") or {}) for p in proteins)
+                has_p_hyper = any("p_hyper" in (p.get("properties") or {}) for p in proteins)
                 items = []
                 for i in proteins:
                     new_i = {
@@ -1238,6 +1240,11 @@ def result_view(request) -> Response:
                     }
                     if "score" in i:
                         new_i["score"] = i["score"]
+                    props = i.get("properties") or {}
+                    if has_diamond_rank:
+                        new_i["diamond_rank"] = props.get("diamond_rank", "")
+                    if has_p_hyper:
+                        new_i["p_hyper"] = props.get("p_hyper", "")
                     items.append(new_i)
             else:
                 items = proteins
