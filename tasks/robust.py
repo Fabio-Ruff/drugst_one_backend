@@ -16,7 +16,7 @@ from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_pp
 CONDA_ENV_NAME = "robust"
 TOOL_EXECUTABLE = "robust-pcst"
 TOOL_TIMEOUT_SECONDS = 25 * 60
-UPPER_TREE_REQUEST_CAP = 500
+UPPER_TREE_REQUEST_CAP = 100
 MAX_PYTHONHASHSEED = 2**32 - 1
 # TODO: check properties again
 _ROBUST_PROPERTY_NAMES = ("significance", "nrOfOccurrences", "connected_components_id", "trees",)

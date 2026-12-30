@@ -46,8 +46,8 @@ def build_parser():
                         help="Optional protein-drug interaction dataset.")
     parser.add_argument("--target", type=str, default="drug-target",
                         help="Analysis target.")
-    parser.add_argument("--n", dest="n", type=int, default=200,
-                        help="Number of added DIAMOnD nodes (1 to 1000).")
+    parser.add_argument("--n", dest="n", type=int, default=50,
+                        help="Number of added DIAMOnD nodes (1 to 250).")
     parser.add_argument("--alpha", type=int, default=1,
                         help="Integer seed weight for DIAMOnD (1 to 100).")
     parser.add_argument("--identifier", type=str, default="uniprot",

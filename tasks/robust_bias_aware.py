@@ -20,7 +20,7 @@ from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_pp
 CONDA_ENV_NAME = "robust_bias_aware"
 TOOL_EXECUTABLE = "robust-bias-aware"
 TOOL_TIMEOUT_SECONDS = 25 * 60
-UPPER_TREE_REQUEST_CAP = 500
+UPPER_TREE_REQUEST_CAP = 100
 MAX_PYTHONHASHSEED = 2**32 - 1
 ALLOWED_STUDY_BIAS_SCORES = ("None", "BAIT_USAGE", "STUDY_ATTENTION")
 _ROBUST_PROPERTY_NAMES = ("significance", "nrOfOccurrences", "connected_components_id", "trees",)

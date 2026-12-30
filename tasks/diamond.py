@@ -16,7 +16,7 @@ from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_pp
 CONDA_ENV_NAME = "diamond"
 TOOL_EXECUTABLE = "diamond-module"
 TOOL_TIMEOUT_SECONDS = 25 * 60
-UPPER_ADDED_NODES_CAP = 1000
+UPPER_ADDED_NODES_CAP = 250
 UPPER_ALPHA_CAP = 100
 logger = logging.getLogger(__name__)
 
@@ -179,11 +179,12 @@ def _parse_output(
     #     hypergeometric connectivity p-value at the iteration the protein was added, measuring how unlikely it is by chance
     #     for a node of degree k to have kb connections to the current module (lower p_hyper = stronger statistical significance).
     # Note: graph-tool zero-initializes vertex properties for seed vertices (rank=0, p_hyper=0.0), so we only attach
-    # diamond_rank, p_hyper, and scores for non-seed nodes with rank > 0.
+    # diamond_rank and p_hyper for non-seed nodes with rank > 0. We intentionally do NOT expose p_hyper under
+    # node_attributes["scores"] because p_hyper is a p-value (lower = better) and the frontend renders dedicated
+    # "DIAMOnD rank" and "DIAMOnD p-value" columns directly from node.properties.
     rank_map = vertex_properties["rank"] if "rank" in vertex_properties else None
     p_hyper_map = vertex_properties["p_hyper"] if "p_hyper" in vertex_properties else None
     diamond_properties: dict[str, dict[str, object]] = {node_id: {} for node_id in node_ids}
-    scores: dict[str, float] = {}
 
     for node_id, vertex in zip(node_ids, vertices):
         if is_seed[node_id]:
@@ -197,11 +198,6 @@ def _parse_output(
             parsed_p_hyper = parse_finite_float(graph_value_to_json(p_hyper_map[vertex]))
             if parsed_p_hyper is not None:
                 diamond_properties[node_id]["p_hyper"] = parsed_p_hyper
-                # Expose p_hyper as standard Drugst.One score so result_view() attaches it to node["score"] for table display
-                scores[node_id] = parsed_p_hyper
-
-    if scores:
-        node_attributes["scores"] = scores
 
     edges = [{"from": str(names[edge.source()]), "to": str(names[edge.target()])} for edge in graph.edges()]
     return {
@@ -221,7 +217,7 @@ def diamond(task_hook: TaskHook):
     # the following positional arguments are expected by diamond-module (order matters):
     # [1] network_file : delimiter-separated edgelist without a non-comment header (first 2 columns = interaction)
     # [2] seed_file    : newline-separated seed identifiers (first column used)
-    # [3] n            : desired number of added DIAMOnD genes (positive int, default: 200)
+    # [3] n            : desired number of added DIAMOnD genes (positive int, default: 50)
     # [4] alpha        : integer seed weight (positive int, default: 1)
     # [5] outfile_name : path to output TSV (#rank, DIAMOnD_node, p_hyper)
 
@@ -232,10 +228,10 @@ def diamond(task_hook: TaskHook):
     # [3] n (number of added DIAMOnD nodes)
     # Type: int
     # Semantics: number of iterations / new proteins iteratively added to the disease module
-    # Example: 200
-    # Reasonable default: 200 (matches diamond-module & nf-core/diseasemodulediscovery diamond_n)
-    # Acceptable values: integer in [1, UPPER_ADDED_NODES_CAP] (capped at 1000 in Drugst.One)
-    n = task_hook.parameters.get("n", 200)
+    # Example: 50
+    # Reasonable default: 50 (capped at UPPER_ADDED_NODES_CAP=250 in Drugst.One)
+    # Acceptable values: integer in [1, UPPER_ADDED_NODES_CAP]
+    n = task_hook.parameters.get("n", 50)
 
     # [4] alpha (seed weight)
     # Type: int
