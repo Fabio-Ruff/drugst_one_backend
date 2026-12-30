@@ -9,6 +9,7 @@ validation, and tool input serialization that can be shared by nf-core-algorithm
 import logging
 import os
 import sys
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
@@ -79,6 +80,51 @@ def as_clean_strings(value: object, *, upper: bool = False) -> list[str]:
     return cleaned
 
 
+def validate_unit_float(
+    name: str,
+    value: object,
+    *,
+    min_inclusive: bool = True,
+) -> float:
+    """Validate that a parameter is a finite float in [0, 1] or (0, 1]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Invalid parameter '{name}': expected a number, got {value!r}.")
+    numeric = float(value)
+    lower_ok = numeric >= 0.0 if min_inclusive else numeric > 0.0
+    if not math.isfinite(numeric) or not lower_ok or numeric > 1.0:
+        interval = "[0, 1]" if min_inclusive else "(0, 1]"
+        raise ValueError(f"Invalid parameter '{name}': expected a finite number in {interval}, got {value!r}.")
+    
+    return numeric
+
+
+def graph_value_to_json(value: object) -> object:
+    """Convert graph-tool property values into JSON-compatible Python values."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    if isinstance(value, (list, tuple)):
+        return [graph_value_to_json(item) for item in value]
+    if hasattr(value, "tolist"):
+        return graph_value_to_json(value.tolist())
+    if hasattr(value, "item"):
+        return graph_value_to_json(value.item())
+    raise TypeError(f"Unsupported GraphML property value: {type(value).__name__}")
+
+def parse_finite_float(value: object) -> float | None:
+    """Parse a scalar property value as a finite float, returning None for missing/NaN/NA values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    
+    return numeric if math.isfinite(numeric) else None
+
 def load_ppi_graph(
     data_directory: str,
     graph_id_space: str,
@@ -115,8 +161,11 @@ def load_ppi_graph(
         if exclude_drugstone_ppi_edges:
             g = remove_ppi_edges(g)
         g = add_edges(g, list(input_edges))
-    if custom_nodes:
-        g, _, _ = filter_proteins(g, list(custom_nodes), [], seed_set)
+    if custom_nodes is not None:
+        custom_node_ids = list(custom_nodes)
+        if not custom_node_ids:
+            raise ValueError("Filtering skipped as custom node filtering requires at least one node.")
+        g, _, _ = filter_proteins(g, custom_node_ids, [], seed_set)
 
     return g
 
@@ -207,6 +256,11 @@ def write_ppi_inputs(
     seeds_file = work_dir / seeds_filename
     seeds_file.write_text("".join(f"{seed}\n" for seed in sorted(valid_seeds)), encoding="utf-8")
     network_file = work_dir / network_filename
-    network_file.write_text("".join(f"{u}{delimiter}{v}\n" for u, v in edges), encoding="utf-8")
+    # important: ROBUST unconditionally skips first line (expects header) -> added edge list header to avoid losing first edge
+    network_file.write_text(
+        f"source{delimiter}target\n"
+        + "".join(f"{u}{delimiter}{v}\n" for u, v in edges),
+        encoding="utf-8",
+    )
 
     return seeds_file, network_file

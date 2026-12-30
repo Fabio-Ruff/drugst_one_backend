@@ -5,9 +5,10 @@ invocation, timeout handling, stderr/stdout error formatting, and output file
 existence checks for isolated tools (ROBUST-bias-aware, ROBUST, DOMINO, etc.).
 """
 
+import os
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 
@@ -29,14 +30,16 @@ def run_conda_tool(
     timeout_seconds: int = 25 * 60, # default 25 still inside the 30 minute rq task timeout!
     expected_output: Path | None = None,
     conda_executable: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a CLI tool inside a named Conda environment and validate its outcome."""
     conda = conda_executable or resolve_conda_executable()
     # Explicit "--" separator is required so tool flags like "-n" are not consumed by `conda run`.
     command = [conda, "run", "--no-capture-output", "--name", env_name, "--", executable, *[str(arg) for arg in args]]
+    process_env = {**os.environ, **{str(k): str(v) for k, v in env.items()}} if env else None
 
     try:
-        result = subprocess.run(command, cwd=cwd, check=False, capture_output=True, text=True, timeout=timeout_seconds)
+        result = subprocess.run(command, cwd=cwd, check=False, capture_output=True, text=True, timeout=timeout_seconds, env=process_env)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{executable} timed out after {timeout_seconds // 60} minutes.") from exc
 

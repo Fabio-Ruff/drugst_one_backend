@@ -1005,7 +1005,11 @@ def result_view(request) -> Response:
     seeds = parameters["seeds"]
     nodes = network["nodes"]
 
+    result_parameters = result.get("parameters")
     parameters = task_parameters(task)
+    # preserve runtime-generated parameters (e.g., auto-generated random seed) alongside DB task parameters
+    if isinstance(result_parameters, dict) and result_parameters.get("seed") is not None:
+        parameters["seed"] = result_parameters["seed"]
     # attach input parameters to output
     result["parameters"] = parameters
     identifier_nodes = set()

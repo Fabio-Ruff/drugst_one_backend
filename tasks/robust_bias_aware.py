@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 import logging
 import math
+import random
 import tempfile
 from pathlib import Path
 
@@ -10,15 +11,18 @@ from drugstone.util.property_calulations import calculate_properties_id_based
 from drugstone.util.query_db import query_proteins_by_identifier
 from tasks.task_hook import TaskHook
 from tasks.util.conda_runner import resolve_conda_executable, run_conda_tool
+from tasks.util.custom_network import filter_proteins
 from tasks.util.module_parser import parse_module
-from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_ppi_graph, match_seeds_in_network, normalize_dataset, normalize_id_space, write_ppi_inputs,)
+from tasks.util.ppi_network import (as_clean_strings, extract_ppi_edges, load_ppi_graph, match_seeds_in_network, normalize_dataset,
+                                    normalize_id_space, write_ppi_inputs, validate_unit_float, graph_value_to_json, parse_finite_float,)
 
 
 CONDA_ENV_NAME = "robust_bias_aware"
 TOOL_EXECUTABLE = "robust-bias-aware"
 TOOL_TIMEOUT_SECONDS = 25 * 60
 UPPER_TREE_REQUEST_CAP = 500
-ALLOWED_STUDY_BIAS_SCORES = ("NONE", "BAIT_USAGE", "STUDY_ATTENTION")
+MAX_PYTHONHASHSEED = 2**32 - 1
+ALLOWED_STUDY_BIAS_SCORES = ("None", "BAIT_USAGE", "STUDY_ATTENTION")
 _ROBUST_PROPERTY_NAMES = ("significance", "nrOfOccurrences", "connected_components_id", "trees",)
 logger = logging.getLogger(__name__)
 
@@ -43,24 +47,6 @@ class PreparedInputs:
     preferred_ensg_by_symbol: dict[str, set[str]] = field(default_factory=dict)
 
 
-def _validate_unit_float(
-    name: str,
-    value: object,
-    *,
-    min_inclusive: bool = True,
-) -> float:
-    """Validate that a parameter is a finite float in [0, 1] or (0, 1]."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"Invalid parameter '{name}': expected a number, got {value!r}.")
-    numeric = float(value)
-    lower_ok = numeric >= 0.0 if min_inclusive else numeric > 0.0
-    if not math.isfinite(numeric) or not lower_ok or numeric > 1.0:
-        interval = "[0, 1]" if min_inclusive else "(0, 1]"
-        raise ValueError(f"Invalid parameter '{name}': expected a finite number in {interval}, got {value!r}.")
-    
-    return numeric
-
-
 def _validate_parameters(
     alpha: object,
     beta: object,
@@ -68,21 +54,27 @@ def _validate_parameters(
     tau: object,
     study_bias_scores: object,
     gamma: object,
-) -> tuple[float, float, int, float, str, float]:
+    seed: object = None,
+) -> tuple[float, float, int, float, str, float, int | None]:
     """Validate ROBUST-bias-aware parameters strictly before launching the CLI tool."""
-    validated_alpha = _validate_unit_float("alpha", alpha, min_inclusive=True)
-    validated_beta = _validate_unit_float("beta", beta, min_inclusive=True)
+    validated_alpha = validate_unit_float("alpha", alpha, min_inclusive=True)
+    validated_beta = validate_unit_float("beta", beta, min_inclusive=True)
     if isinstance(num_trees, bool) or not isinstance(num_trees, int) or num_trees <= 0 or num_trees > UPPER_TREE_REQUEST_CAP:
         raise ValueError(f"Invalid parameter 'num_trees': expected an integer in [1, {UPPER_TREE_REQUEST_CAP}], got {num_trees!r}.")
-    validated_tau = _validate_unit_float("tau", tau, min_inclusive=False)
+    validated_tau = validate_unit_float("tau", tau, min_inclusive=False)
     if not isinstance(study_bias_scores, str):
         raise ValueError(f"Invalid parameter 'study_bias_scores': expected one of {', '.join(ALLOWED_STUDY_BIAS_SCORES)}, got {study_bias_scores!r}.")
     validated_study_bias = study_bias_scores.strip()
+    # against tool README does not accept "NONE" as a valid value, but accepts "None" -> fallback
+    if validated_study_bias.lower() == "none":
+        validated_study_bias = "None"
     if validated_study_bias not in ALLOWED_STUDY_BIAS_SCORES:
         raise ValueError(f"Invalid parameter 'study_bias_scores': {study_bias_scores!r}. Expected one of {', '.join(ALLOWED_STUDY_BIAS_SCORES)} (custom CSV file paths are not supported).")
-    validated_gamma = _validate_unit_float("gamma", gamma, min_inclusive=True)
+    validated_gamma = validate_unit_float("gamma", gamma, min_inclusive=True)
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed > MAX_PYTHONHASHSEED):
+        raise ValueError(f"Invalid parameter 'seed': expected an integer in [0, {MAX_PYTHONHASHSEED}], got {seed!r}.")
 
-    return validated_alpha, validated_beta, num_trees, validated_tau, validated_study_bias, validated_gamma
+    return validated_alpha, validated_beta, num_trees, validated_tau, validated_study_bias, validated_gamma, seed
 
 
 # this maps only if necessary in prepare_inputs() for "ensg" and builds forward and backwards mapping
@@ -113,6 +105,40 @@ def _map_ensg_to_symbols(
             preferred_ensg_by_symbol.setdefault(graph_id.casefold(), set()).add(clean_value.upper())
 
     return symbols_by_ensg, preferred_ensg_by_symbol
+
+
+def _filter_to_ensg_mapped_symbols(g: gt.Graph, reviewed: bool) -> gt.Graph:
+    """Keep only symbol-space protein vertices that have an ENSG mapping."""
+    graph_symbols_by_folded_id: dict[str, set[str]] = {}
+    for vertex in g.vertices():
+        if g.vertex_properties["type"][vertex] != "protein":
+            continue
+        symbol = str(g.vertex_properties["internal_id"][vertex]).strip()
+        if symbol:
+            graph_symbols_by_folded_id.setdefault(symbol.casefold(), set()).add(symbol)
+
+    graph_symbols = {
+        symbol
+        for symbols in graph_symbols_by_folded_id.values()
+        for symbol in symbols
+    }
+    if not graph_symbols:
+        return g
+
+    records, _ = query_proteins_by_identifier(graph_symbols, "symbol", reviewed)
+    mapped_symbol_ids: set[str] = set()
+    for record in records:
+        if not as_clean_strings(record.get("ensg")):
+            continue
+        for symbol in as_clean_strings(record.get("symbol")):
+            mapped_symbol_ids.update(graph_symbols_by_folded_id.get(symbol.casefold(), set()))
+
+    if len(mapped_symbol_ids) < len(graph_symbols):
+        unmapped_count = len(graph_symbols) - len(mapped_symbol_ids)
+        logger.info("Filtering %d symbol nodes without an ENSG mapping.", unmapped_count) # debug
+        g, _, _ = filter_proteins(g, mapped_symbol_ids, [], set())
+
+    return g
 
 
 def _prepare_inputs(
@@ -173,7 +199,7 @@ def _prepare_inputs(
                        for edge in input_edges if edge.get("from") and edge.get("to")]
         graph_custom_nodes = as_clean_strings(custom_nodes) if custom_nodes else None
 
-    # --- 3. Load precomputed .gt PPI graph and apply optional custom edges / custom node filtering
+    # --- 3. Load the graph and apply custom filters before excluding symbols without ENSG mappings.
     g = load_ppi_graph(
         task_hook.data_directory,
         graph_id_space,
@@ -186,6 +212,9 @@ def _prepare_inputs(
         input_edges=graph_edges,
         custom_nodes=graph_custom_nodes,
     )
+    # this filters out any symbol-space protein nodes that do not have an ENSG mapping (if requested_id_space == "ensg") so that the tool input files only contain valid seeds and network nodes
+    if requested_id_space == "ensg":
+        g = _filter_to_ensg_mapped_symbols(g, reviewed)
 
     # --- 4. Serialize PPI edges and match valid seeds against the active network
     task_hook.set_progress(0.2, "Serializing network for robust-bias-aware")
@@ -207,34 +236,6 @@ def _prepare_inputs(
         preferred_ensg_by_symbol=preferred_ensg_by_symbol,
     )
 
-
-def _graph_value_to_json(value: object) -> object:
-    """Convert graph-tool property values into JSON-compatible Python values."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        if isinstance(value, float) and not math.isfinite(value):
-            return None
-        return value
-    if isinstance(value, bytes):
-        return value.decode("utf-8")
-    if isinstance(value, (list, tuple)):
-        return [_graph_value_to_json(item) for item in value]
-    if hasattr(value, "tolist"):
-        return _graph_value_to_json(value.tolist())
-    if hasattr(value, "item"):
-        return _graph_value_to_json(value.item())
-    raise TypeError(f"Unsupported GraphML property value: {type(value).__name__}")
-
-
-def _parse_finite_float(value: object) -> float | None:
-    """Parse a scalar property value as a finite float, returning None for missing/NaN/NA values."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return None
-    
-    return numeric if math.isfinite(numeric) else None
 
 
 def _parse_output(output_file: Path, seeds_file: Path) -> dict:
@@ -270,7 +271,7 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
         if property_name in vertex_properties:
             property_map = vertex_properties[property_name]
             for node_id, vertex in zip(node_ids, vertices):
-                value = _graph_value_to_json(property_map[vertex])
+                value = graph_value_to_json(property_map[vertex])
                 if value is None:
                     continue
                 if property_name == "trees" and isinstance(value, list):
@@ -282,7 +283,7 @@ def _parse_output(output_file: Path, seeds_file: Path) -> dict:
         significance_map = vertex_properties["significance"]
         scores: dict[str, float] = {}
         for node_id, vertex in zip(node_ids, vertices):
-            parsed_score = _parse_finite_float(_graph_value_to_json(significance_map[vertex]))
+            parsed_score = parse_finite_float(graph_value_to_json(significance_map[vertex]))
             if parsed_score is not None:
                 scores[node_id] = parsed_score
         node_attributes["scores"] = scores
@@ -418,7 +419,7 @@ def robust_bias_aware(task_hook: TaskHook):
         #- .graphml: A .graphml file is written that contains the following vertex properties: isSeed, significance, nrOfOccurrences, connected_components_id, trees
         #- .csv: A .csv file which contains a vertex table with #occurrences, %occurrences, terminal (isSeed)
         #- everything else: An edge list
-    # output file is created in a temporary directory and passed to the tool, then parsed and returned to the frontend via task_hook.set_results()
+    # output file is created in a temporary directory, thhen parsed and returned to the frontend via task_hook.set_results()
 
     # these options should also be available to user frontend
     ## Optional arguments:
@@ -435,6 +436,17 @@ def robust_bias_aware(task_hook: TaskHook):
             # 2. '.tsv' file should be tab-separated
             # 3. '.csv' file should be comma-separated
     # as Drugstone offers more PPI datasets (+ NeDRex, IID, IntAct, OmniPath) usage of a text file is preferred
+
+    # seed : int, optional (default: None)
+    # Type: int (optional)
+    # Semantics: The seed for the robust-bias-aware algorithm (passed via PYTHONHASHSEED to the subprocess). If None, a random seed is generated
+    # Example: 42
+    # Reasonable default: None (auto-generated via random.randint(1, 10000))
+    # Acceptable values: integer in [0, 4294967295] (CPython PYTHONHASHSEED range), or None
+    seed = task_hook.parameters.get("seed", None)
+    # If seed is not set, generate a random seed.
+    if seed is None:
+        seed = random.randint(1, 10000)
 
     # --alpha ALPHA
     # Type: float
@@ -481,7 +493,9 @@ def robust_bias_aware(task_hook: TaskHook):
     # Semantics: specify edge weight function used by ROBUST
     # Example: --study_bias_scores BAIT_USAGE
     # Reasonable default: BAIT_USAGE
-    # Acceptable values: NONE or None, BAIT_USAGE, STUDY_ATTENTION (NONE or None leads to running ROBUST with uniform edge costs)
+    # Acceptable values: None, BAIT_USAGE, STUDY_ATTENTION (NONE or None leads to running ROBUST with uniform edge costs)
+    # fixed NONE as an option as this is an illegal argument according to debug suite (and therefore defaults to BAIT_USAGE)
+    # /opt/conda/envs/robust_bias_aware/lib/python3.12/site-packages/robust/main.py:88: UserWarning: Illegal value NONE for parameter \"study_bias_scores\".\n==> Setting parameter \"study_bias_scores\" to \"BAIT_USAGE\"\n warnings.warn(f'Illegal value {study_bias_scores} for parameter \"study_bias_scores\".\\n'\n"
     #   [outdated for Drugst.One backend: custom two-column CSV file paths are intentionally rejected by _validate_parameters()]
     study_bias_scores = task_hook.parameters.get("study_bias_scores", "BAIT_USAGE")
 
@@ -496,7 +510,8 @@ def robust_bias_aware(task_hook: TaskHook):
     gamma = task_hook.parameters.get("gamma", 1.0)
 
     # these parameters are specified and validated by the frontend, but additional backend validation at task endpoint with the above valid ranges
-    alpha, beta, num_trees, tau, study_bias_scores, gamma = _validate_parameters(alpha, beta, num_trees, tau, study_bias_scores, gamma)
+    alpha, beta, num_trees, tau, study_bias_scores, gamma, seed = _validate_parameters(alpha, beta, num_trees, tau, study_bias_scores, gamma, seed)
+    task_hook.parameters["seed"] = seed
     # Type: int.
     # Semantics: Number of threads used for running the analysis (if using gt with OpenMP support)
     # Example: 1.
@@ -539,6 +554,7 @@ def robust_bias_aware(task_hook: TaskHook):
             timeout_seconds=TOOL_TIMEOUT_SECONDS,
             expected_output=output_file,
             conda_executable=conda,
+            env={"PYTHONHASHSEED": str(seed)}, # enforces deterministic randomization in the robust-bias-aware tool
         )
 
         task_hook.set_progress(0.9, "Parsing robust-bias-aware results")
@@ -551,8 +567,9 @@ def robust_bias_aware(task_hook: TaskHook):
 
         if prepared.requested_id_space == "ensg":
             results = _translate_results_to_ensg(results, prepared.reviewed, prepared.preferred_ensg_by_symbol, seeds)
-        # omit "parameters" here (matching multi_steiner.py) as drugstone/views.py:result_view() already attaches them from Task in the DB
+        # attach task_hook.parameters (mirroring clustering tasks) so runtime-generated values like seed are returned by drugstone/views.py:result_view()
         results.update({
+            "parameters": task_hook.parameters,
             "gene_interaction_dataset": ppi_dataset,
             "drug_interaction_dataset": pdi_dataset,
         })
