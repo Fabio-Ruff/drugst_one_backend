@@ -39,7 +39,7 @@ dependencies = [
     "numpy>=1.23.5,<2",
     "omnipath==1.0.8",
     "pandas>=2.0.0",
-    "pillow>=13.0.0",
+    "pillow (>=13.0.0,<14.0.0)",
     "psycopg2-binary==2.9.10",
     "python-dateutil>=2.8.2",
     "python-louvain==0.16",
