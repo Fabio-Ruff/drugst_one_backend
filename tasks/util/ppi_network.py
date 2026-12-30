@@ -246,6 +246,7 @@ def write_ppi_inputs(
     network_filename: str = "network.tsv",
     seeds_filename: str = "seeds.txt",
     delimiter: str = "\t",
+    include_header: bool = True,
 ) -> tuple[Path, Path]:
     """Validate non-empty edges/seeds and serialize them into temporary tool files."""
     if not edges:
@@ -256,11 +257,9 @@ def write_ppi_inputs(
     seeds_file = work_dir / seeds_filename
     seeds_file.write_text("".join(f"{seed}\n" for seed in sorted(valid_seeds)), encoding="utf-8")
     network_file = work_dir / network_filename
-    # important: ROBUST unconditionally skips first line (expects header) -> added edge list header to avoid losing first edge
-    network_file.write_text(
-        f"source{delimiter}target\n"
-        + "".join(f"{u}{delimiter}{v}\n" for u, v in edges),
-        encoding="utf-8",
-    )
+    # important: ROBUST (+bias-aware) unconditionally skips first line (expects header) -> added edge list header by default;
+    # tools like DIAMOnD however, parse line 1 as an edge and pass include_header=False
+    header = f"source{delimiter}target\n" if include_header else ""
+    network_file.write_text(header + "".join(f"{u}{delimiter}{v}\n" for u, v in edges), encoding="utf-8")
 
     return seeds_file, network_file

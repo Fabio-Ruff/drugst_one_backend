@@ -25,8 +25,8 @@ def filter_diamond(g, module, filter_column, seeds):
         reader = csv.DictReader(file, lineterminator="\n", delimiter="\t")
         for row in reader:
             v = gtu.find_vertex(g, g.vp.name, row["DIAMOnD_node"])[0]
-            g.vp["rank"][v] = row["#rank"]
-            g.vp["p_hyper"][v] = row["p_hyper"]
+            g.vp["rank"][v] = int(row["#rank"])
+            g.vp["p_hyper"][v] = float(row["p_hyper"])
             g.vp[filter_column][v] = True
 
         # add seed genes
